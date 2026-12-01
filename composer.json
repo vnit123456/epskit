@@ -3,6 +3,11 @@
     "description": "Pure-PHP toolkit for EPS files: previews, EPS to PDF conversion, and EPS / PDF / Illustrator thumbnails with PDFium, without Ghostscript.",
     "type": "library",
     "license": "Apache-2.0",
+    "authors": [
+        {
+            "name": "Tran Ba Dai"
+        }
+    ],
     "keywords": [
         "eps",
         "encapsulated",

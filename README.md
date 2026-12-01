@@ -229,5 +229,7 @@ PostScript, Photoshop and Illustrator are trademarks of Adobe. epskit is not aff
 
 ## License
 
-epskit's own code: Apache License 2.0, see [LICENSE](LICENSE). Bundled third-party components (PDFium,
+Copyright 2026 Tran Ba Dai.
+
+epskit's own code: Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Bundled third-party components (PDFium,
 CMap resources) keep their licenses, all permissive: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
