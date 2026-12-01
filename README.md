@@ -3,7 +3,9 @@
 Pure-PHP toolkit for EPS (Encapsulated PostScript-compatible) files, with no Ghostscript and no other
 external program.
 
-**Status:** early development. Preview extraction works; EPS → PDF conversion is planned.
+**Status:** early development. Preview extraction works. The PostScript interpreter that will drive
+EPS → PDF conversion runs real-world procedure sets (Adobe Illustrator CS5–2023, Illustrator 3–8,
+Photoshop EPS) to the end, but does not produce output yet: the PDF writer is the next step.
 
 ## What it does today
 
@@ -61,11 +63,28 @@ vendor/bin/epskit preview artwork.eps artwork.png --min=200
 vendor/bin/epskit extract artwork.eps out/
 ```
 
+## PostScript interpreter (in progress)
+
+`Epskit\PostScript\Interpreter` is a LanguageLevel 3 interpreter written from the PostScript Language
+Reference: scanner, execution loop, error handling (`errordict`, `stopped`), save/restore, about 300
+operators, filters (ASCIIHex, ASCII85, RunLength, LZW, Flate, SubFile, ReusableStream; DCT is delimited and
+passed through), `eexec`, resources and CMaps, graphics state, paths and colors. Painting operations go to a
+`Device`; the PDF device is not written yet.
+
+```php
+$vm = new Epskit\PostScript\Interpreter();      // NullDevice: counts painting operations
+$ok = $vm->run($eps->postScript());               // false: $vm->failure says what stopped it
+```
+
 ## Safety
 
-EPS files are untrusted input. epskit never executes PostScript, never touches the file system on
-behalf of the input, checks every offset and length, and limits image sizes (`PreviewExtractor`
-takes a pixel limit, 50 million by default).
+EPS files are untrusted input. Preview extraction never executes PostScript, checks every offset and
+length, and limits image sizes (`PreviewExtractor` takes a pixel limit, 50 million by default).
+
+The interpreter has no way to reach the host file system (`file`, `run`, `deletefile`, `renamefile` fail
+with `invalidfileaccess`; only `%stdout`/`%stderr` exist, captured in memory) and enforces limits on
+operations, time, memory, stack depths, string and array sizes (`Epskit\PostScript\Limits`). An internal
+defect is reported as a failure instead of escaping to the host.
 
 ## Development
 

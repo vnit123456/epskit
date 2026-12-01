@@ -17,7 +17,7 @@ final class Lzw
      * @param int $maxOutput stop with an error when the output would exceed this many bytes
      * @throws EpskitException on a corrupt code stream or when $maxOutput is exceeded
      */
-    public static function decode(string $data, bool $earlyChange = true, int $maxOutput = PHP_INT_MAX): string
+    public static function decode(string $data, bool $earlyChange = true, int $maxOutput = PHP_INT_MAX, int $offset = 0, ?int &$end = null): string
     {
         $len = strlen($data);
         $early = $earlyChange ? 1 : 0;
@@ -25,7 +25,8 @@ final class Lzw
         $outLen = 0;
         $bitBuf = 0;
         $bitCount = 0;
-        $pos = 0;
+        $pos = $offset;
+        $end = $len;
         $width = 9;
         $table = [];
         for ($i = 0; $i < 256; $i++) {
@@ -53,6 +54,7 @@ final class Lzw
                 continue;
             }
             if ($code === 257) {
+                $end = $pos;
                 break;
             }
             if ($prev === null) {

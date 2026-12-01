@@ -324,6 +324,20 @@ final class Fixtures
         return $out;
     }
 
+    /** eexec encryption (Adobe Type 1 Font Format), with four leading random bytes, as binary or hex. */
+    public static function eexecEncrypt(string $plain, bool $hex): string
+    {
+        $r = 55665;
+        $out = '';
+        foreach (str_split("abcd" . $plain) as $ch) {
+            $c = ord($ch) ^ ($r >> 8);
+            $r = (($c + $r) * 52845 + 22719) & 0xFFFF;
+            $out .= chr($c);
+        }
+
+        return $hex ? implode("\n", str_split(strtoupper(bin2hex($out)), 64)) : $out;
+    }
+
     private static function applyPredictor(string $data, int $rowBytes, int $spp): string
     {
         $out = $data;
