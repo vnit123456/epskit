@@ -58,6 +58,8 @@ final class Interpreter
     public ?array $failure = null;
     /** @var array<string, string> */
     public array $warnings = [];
+    /** @var array{float, float}|null glyph width set by setcachedevice / setcharwidth inside a Type 3 glyph */
+    public ?array $charWidth = null;
     /** When true, every PostScript error (including ones caught by stopped) is logged in $errorLog. */
     public bool $traceErrors = false;
     /** @var list<string> */

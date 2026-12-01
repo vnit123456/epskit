@@ -3,9 +3,9 @@
 Pure-PHP toolkit for EPS (Encapsulated PostScript-compatible) files, with no Ghostscript and no other
 external program.
 
-**Status:** early development. Preview extraction works. The PostScript interpreter that will drive
-EPS → PDF conversion runs real-world procedure sets (Adobe Illustrator CS5–2023, Illustrator 3–8,
-Photoshop EPS) to the end, but does not produce output yet: the PDF writer is the next step.
+**Status:** early development. Preview extraction works. EPS → PDF conversion (`Epskit\EpsToPdf`) writes
+paths, fills, strokes, clipping, colors (spot colors kept), images, smooth shadings, patterns and text in
+embedded Type 1 / Type 3 fonts; fonts that are not embedded (e.g. Japanese CID fonts) are still missing.
 
 ## What it does today
 
@@ -53,6 +53,12 @@ if ($best !== null) {
 
 $eps->dsc()->creator();                // DSC header comments
 $eps->boundingBox();                   // [llx, lly, urx, ury] in points
+
+// EPS → PDF (work in progress, see Status)
+$result = (new Epskit\EpsToPdf())->convert($eps);
+file_put_contents('artwork.pdf', $result->pdf);
+$result->complete;                     // false when the program stopped on an error ($result->failure)
+$result->warnings;                     // features not converted yet, substituted fonts…
 ```
 
 Command line:
@@ -68,8 +74,8 @@ vendor/bin/epskit extract artwork.eps out/
 `Epskit\PostScript\Interpreter` is a LanguageLevel 3 interpreter written from the PostScript Language
 Reference: scanner, execution loop, error handling (`errordict`, `stopped`), save/restore, about 300
 operators, filters (ASCIIHex, ASCII85, RunLength, LZW, Flate, SubFile, ReusableStream; DCT is delimited and
-passed through), `eexec`, resources and CMaps, graphics state, paths and colors. Painting operations go to a
-`Device`; the PDF device is not written yet.
+passed through), `eexec`, resources and CMaps, graphics state, paths, colors, Type 1 charstrings and Type 3
+fonts. Painting operations go to a `Device`; `Epskit\Pdf\PdfDevice` writes them as one PDF page.
 
 ```php
 $vm = new Epskit\PostScript\Interpreter();      // NullDevice: counts painting operations

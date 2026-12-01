@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Epskit\PostScript\Ops;
 
 use Epskit\PostScript\Access;
+use Epskit\PostScript\ImageSamples;
 use Epskit\PostScript\Interpreter;
 use Epskit\PostScript\PsArray;
 use Epskit\PostScript\PsDict;
@@ -106,7 +107,7 @@ final class PaintOps
             $polarity = $vm->popBool();
             $h = $vm->popInt();
             $w = $vm->popInt();
-            self::paintImage($vm, $w, $h, 1, 1, $matrix, [$src], false, true, $polarity ? [0.0, 1.0] : [1.0, 0.0], null);
+            self::paintImage($vm, $w, $h, 1, 1, $matrix, [$src], false, true, $polarity ? [1.0, 0.0] : [0.0, 1.0], null);
         });
 
         $vm->op('execform', static function () use ($vm): void {
@@ -177,7 +178,7 @@ final class PaintOps
         }
     }
 
-    /** ImageType 1, 3 and 4 dictionaries for image and imagemask. */
+    /** ImageType 1, 3 and 4 dictionaries for image and imagemask (PLRM 4.10.5–4.10.6). */
     private static function imageDict(Interpreter $vm, PsDict $d, bool $mask): void
     {
         $type = $d->vals['ImageType'] ?? 1;
@@ -188,20 +189,55 @@ final class PaintOps
                 throw new PsError('typecheck');
             }
             $interleave = $d->vals['InterleaveType'] ?? 1;
-            if ($interleave === 3) {
-                // separate data sources: the mask is read first
-                self::imageDict($vm, self::withType($vm, $maskDict, 1), true);
+            if ($interleave !== 3) {
+                // Mask samples interleaved with the image data: read the data as one block and paint it unmasked.
+                $vm->warnings['imagetype3'] = 'masked images with InterleaveType ' . (is_int($interleave) ? $interleave : '?') . ' are painted without their mask';
                 self::imageDict($vm, self::withType($vm, $data, 1), false);
 
                 return;
             }
-            self::imageDict($vm, self::withType($vm, $data, 1), false);
+            // Separate sources: the mask is read first, then the image is painted through it.
+            $stencil = self::readImage($vm, $maskDict, true);
+            $image = self::readImage($vm, $data, false);
+            if ($stencil !== null && $image !== null) {
+                $image['stencil'] = $stencil;
+                $vm->device->image($vm->gs, $image);
+            }
 
             return;
         }
         if ($type !== 1 && $type !== 4) {
             throw new PsError('rangecheck', 'ImageType ' . (is_int($type) ? $type : '?'));
         }
+        $image = self::readImage($vm, $d, $mask);
+        if ($image === null) {
+            return;
+        }
+        if ($type === 4) {
+            $mc = $d->vals['MaskColor'] ?? null;
+            if ($mc instanceof PsArray) {
+                $image['maskColor'] = array_map('intval', $mc->items());
+            }
+        }
+        $vm->device->image($vm->gs, $image);
+    }
+
+    private static function withType(Interpreter $vm, PsDict $d, int $type): PsDict
+    {
+        $c = $vm->newDict(count($d->vals) + 1);
+        $c->vals = $d->vals;
+        $c->vals['ImageType'] = $type;
+
+        return $c;
+    }
+
+    /**
+     * Reads an image dictionary's data. Returns null for an empty image.
+     *
+     * @return array<string, mixed>|null
+     */
+    private static function readImage(Interpreter $vm, PsDict $d, bool $mask): ?array
+    {
         $get = static fn (string $k) => $d->vals[$k] ?? throw new PsError('undefined', $k);
         $w = $get('Width');
         $h = $get('Height');
@@ -216,16 +252,11 @@ final class PaintOps
         $sources = $multi && $src instanceof PsArray && !$src->exec ? $src->items() : [$src];
         $decode = $d->vals['Decode'] ?? null;
         $decodeVals = $decode instanceof PsArray ? array_map('floatval', $decode->items()) : null;
-        self::paintImage($vm, $w, $h, $bpc, $ncomp, $matrix, $sources, $multi, $mask, $decodeVals, $mask ? null : $vm->gs->colorSpace);
-    }
+        if ($mask && $decodeVals === null) {
+            $decodeVals = [0.0, 1.0];
+        }
 
-    private static function withType(Interpreter $vm, PsDict $d, int $type): PsDict
-    {
-        $c = $vm->newDict(count($d->vals) + 1);
-        $c->vals = $d->vals;
-        $c->vals['ImageType'] = $type;
-
-        return $c;
+        return self::read($vm, $w, $h, $bpc, $ncomp, $matrix, $sources, $multi, $mask, $decodeVals, $mask ? null : $vm->gs->colorSpace);
     }
 
     /**
@@ -236,25 +267,49 @@ final class PaintOps
      */
     private static function paintImage(Interpreter $vm, int $w, int $h, int $bpc, int $ncomp, array $matrix, array $sources, bool $multi, bool $mask, ?array $decode, mixed $colorSpace): void
     {
-        if ($w <= 0 || $h <= 0 || !in_array($bpc, [1, 2, 4, 8, 12, 16], true)) {
+        $image = self::read($vm, $w, $h, $bpc, $ncomp, $matrix, $sources, $multi, $mask, $decode, $colorSpace);
+        if ($image !== null) {
+            $vm->device->image($vm->gs, $image);
+        }
+    }
+
+    /**
+     * The device's image description: samples are returned interleaved (one string) with rows padded to
+     * whole bytes, or as the raw JPEG stream for DCTDecode sources.
+     *
+     * @param list<mixed> $sources
+     * @param list<float>|null $decode
+     * @return array<string, mixed>|null
+     */
+    private static function read(Interpreter $vm, int $w, int $h, int $bpc, int $ncomp, array $matrix, array $sources, bool $multi, bool $mask, ?array $decode, mixed $colorSpace): ?array
+    {
+        if ($w < 0 || $h < 0 || !in_array($bpc, [1, 2, 4, 8, 12, 16], true)) {
             throw new PsError('rangecheck');
+        }
+        if ($w === 0 || $h === 0) {
+            return null;
         }
         if ($w * $h > 400_000_000) {
             throw new PsError('limitcheck');
         }
-        $perSource = $multi ? intdiv($w * $bpc + 7, 8) * $h : intdiv($w * $ncomp * $bpc + 7, 8) * $h;
-        $jpeg = null;
+        $image = [
+            'width' => $w, 'height' => $h, 'bitsPerComponent' => $bpc, 'components' => $ncomp, 'matrix' => $matrix,
+            'decode' => $decode, 'mask' => $mask, 'data' => null, 'jpeg' => null, 'colorSpace' => $colorSpace,
+        ];
         if (count($sources) === 1 && $sources[0] instanceof PsFile && $sources[0]->name === 'DCTDecode') {
             $sources[0]->ensure();
-            $jpeg = $sources[0]->jpeg;
-            $data = null;
-        } else {
-            $data = self::readData($vm, $sources, $perSource);
+            $image['jpeg'] = $sources[0]->jpeg;
+
+            return $image;
         }
-        $vm->device->image($vm->gs, [
-            'width' => $w, 'height' => $h, 'bitsPerComponent' => $bpc, 'components' => $ncomp, 'matrix' => $matrix,
-            'decode' => $decode, 'mask' => $mask, 'multi' => $multi, 'data' => $data, 'jpeg' => $jpeg, 'colorSpace' => $colorSpace,
-        ]);
+        if ($multi && count($sources) > 1) {
+            $planes = self::readData($vm, $sources, intdiv($w * $bpc + 7, 8) * $h);
+            $image['data'] = ImageSamples::interleave($planes, $w, $h, $bpc);
+        } else {
+            $image['data'] = self::readData($vm, [$sources[0]], intdiv($w * $ncomp * $bpc + 7, 8) * $h)[0];
+        }
+
+        return $image;
     }
 
     /**

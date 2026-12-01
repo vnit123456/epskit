@@ -6,6 +6,7 @@ namespace Epskit\PostScript\Ops;
 
 use Epskit\PostScript\Access;
 use Epskit\PostScript\Encodings;
+use Epskit\PostScript\Fonts\Text;
 use Epskit\PostScript\Interpreter;
 use Epskit\PostScript\LoopFrame;
 use Epskit\PostScript\PsArray;
@@ -103,101 +104,136 @@ final class FontOps
             $vm->push(self::defineFont($vm, $key, $d));
         });
 
-        // Text painting: operands are checked; glyphs are not drawn yet.
+        // Text painting (Text renders Type 1 and Type 3 glyphs as filled outlines).
         $vm->op('show', static function () use ($vm): void {
-            $vm->popString();
-            self::needPoint($vm);
+            $s = $vm->popString();
+            Text::show($vm, $s->value(), Text::PAINT);
         });
         $vm->op('ashow', static function () use ($vm): void {
-            $vm->popString();
-            $vm->popNum();
-            $vm->popNum();
-            self::needPoint($vm);
+            $s = $vm->popString();
+            $ay = $vm->popFloat();
+            $ax = $vm->popFloat();
+            Text::show($vm, $s->value(), Text::PAINT, ['ax' => $ax, 'ay' => $ay]);
         });
         $vm->op('widthshow', static function () use ($vm): void {
-            $vm->popString();
-            $vm->popInt();
-            $vm->popNum();
-            $vm->popNum();
-            self::needPoint($vm);
+            $s = $vm->popString();
+            $char = $vm->popInt();
+            $cy = $vm->popFloat();
+            $cx = $vm->popFloat();
+            Text::show($vm, $s->value(), Text::PAINT, ['cx' => $cx, 'cy' => $cy, 'char' => $char]);
         });
         $vm->op('awidthshow', static function () use ($vm): void {
-            $vm->popString();
-            $vm->popNum();
-            $vm->popNum();
-            $vm->popInt();
-            $vm->popNum();
-            $vm->popNum();
-            self::needPoint($vm);
+            $s = $vm->popString();
+            $ay = $vm->popFloat();
+            $ax = $vm->popFloat();
+            $char = $vm->popInt();
+            $cy = $vm->popFloat();
+            $cx = $vm->popFloat();
+            Text::show($vm, $s->value(), Text::PAINT, ['ax' => $ax, 'ay' => $ay, 'cx' => $cx, 'cy' => $cy, 'char' => $char]);
         });
-        foreach (['xshow', 'yshow', 'xyshow'] as $name) {
-            $vm->op($name, static function () use ($vm): void {
-                $vm->pop();
-                $vm->popString();
-                self::needPoint($vm);
+        foreach (['xshow' => 'x', 'yshow' => 'y', 'xyshow' => 'xy'] as $name => $axes) {
+            $vm->op($name, static function () use ($vm, $axes): void {
+                $nums = self::numbers($vm, $vm->pop());
+                $s = $vm->popString();
+                $disp = [];
+                if ($axes === 'xy') {
+                    for ($i = 0; $i + 1 < count($nums); $i += 2) {
+                        $disp[] = [$nums[$i], $nums[$i + 1]];
+                    }
+                } else {
+                    foreach ($nums as $n) {
+                        $disp[] = $axes === 'x' ? [$n, 0.0] : [0.0, $n];
+                    }
+                }
+                if (count($disp) < $s->len) {
+                    throw new PsError('rangecheck');
+                }
+                Text::show($vm, $s->value(), Text::PAINT, ['xshow' => $disp]);
             });
         }
         $vm->op('glyphshow', static function () use ($vm): void {
-            $vm->pop();
-            self::needPoint($vm);
+            $g = $vm->pop();
+            $name = $g instanceof PsName ? $g->name : (is_int($g) ? (string) $g : throw new PsError('typecheck'));
+            Text::show($vm, '', Text::PAINT, ['glyphs' => [$name]]);
         });
         $vm->op('stringwidth', static function () use ($vm): void {
             $s = $vm->popString();
-            $font = $vm->gs->font;
-            $size = 1.0;
-            if ($font !== null && ($fm = $font->vals['FontMatrix'] ?? null) instanceof PsArray && $fm->len === 6) {
-                $size = abs((float) $fm->get(0)) * 1000;
-            }
-            // Placeholder metrics (half an em per character, in user space) until fonts are rendered.
-            $vm->push($s->len * 0.5 * $size);
-            $vm->push(0.0);
+            [$wx, $wy] = Text::show($vm, $s->value(), Text::MEASURE);
+            $vm->push($wx);
+            $vm->push($wy);
+        });
+        $vm->op('charpath', static function () use ($vm): void {
+            $vm->popBool();
+            $s = $vm->popString();
+            Text::show($vm, $s->value(), Text::PATH);
         });
         $vm->op('cshow', static function () use ($vm): void {
             $s = $vm->popString();
             $proc = $vm->popProc();
+            if ($vm->gs->font === null) {
+                throw new PsError('invalidfont');
+            }
             $entries = [];
             for ($i = 0; $i < $s->len; $i++) {
-                $entries[] = [[$s->byteAt($i), 0.0, 0.0], 0];
+                [$wx, $wy] = Text::charWidth($vm, $s->byteAt($i));
+                $entries[] = [[$s->byteAt($i), $wx, $wy], 0];
             }
             $vm->pushFrame(new LoopFrame(LoopFrame::FORALL_LIST, $proc, $entries, null));
         });
         $vm->op('kshow', static function () use ($vm): void {
             $s = $vm->popString();
             $proc = $vm->popProc();
-            self::needPoint($vm);
-            $entries = [];
-            for ($i = 0; $i + 1 < $s->len; $i++) {
-                $entries[] = [[$s->byteAt($i), $s->byteAt($i + 1)], 0];
+            $bytes = $s->value();
+            for ($i = 0; $i < strlen($bytes); $i++) {
+                Text::show($vm, $bytes[$i], Text::PAINT);
+                if ($i + 1 < strlen($bytes)) {
+                    $vm->push(ord($bytes[$i]));
+                    $vm->push(ord($bytes[$i + 1]));
+                    $vm->callProc($proc);
+                }
             }
-            $vm->pushFrame(new LoopFrame(LoopFrame::FORALL_LIST, $proc, $entries, null));
         });
         $vm->op('setcachedevice', static function () use ($vm): void {
-            for ($i = 0; $i < 6; $i++) {
+            for ($i = 0; $i < 4; $i++) {
                 $vm->popNum();
             }
+            $wy = $vm->popFloat();
+            $wx = $vm->popFloat();
+            $vm->charWidth = [$wx, $wy];
         });
         $vm->op('setcachedevice2', static function () use ($vm): void {
-            for ($i = 0; $i < 10; $i++) {
+            for ($i = 0; $i < 8; $i++) {
                 $vm->popNum();
             }
+            $wy = $vm->popFloat();
+            $wx = $vm->popFloat();
+            $vm->charWidth = [$wx, $wy];
         });
         $vm->op('setcharwidth', static function () use ($vm): void {
-            $vm->popNum();
-            $vm->popNum();
+            $wy = $vm->popFloat();
+            $wx = $vm->popFloat();
+            $vm->charWidth = [$wx, $wy];
         });
         $vm->op('findencoding', static function () use ($vm): void {
             $vm->push(ResourceOps::find($vm, $vm->pop(), 'Encoding'));
         });
     }
 
-    private static function needPoint(Interpreter $vm): void
+    /** Displacements for xshow / yshow / xyshow: an array of numbers. @return list<float> */
+    private static function numbers(Interpreter $vm, mixed $v): array
     {
-        if ($vm->gs->point === null) {
-            throw new PsError('nocurrentpoint');
+        if (!$v instanceof PsArray) {
+            throw new PsError('typecheck', 'encoded number strings are not supported');
         }
-        if ($vm->gs->font === null) {
-            throw new PsError('invalidfont');
+        $out = [];
+        foreach ($v->items() as $n) {
+            if (!is_int($n) && !is_float($n)) {
+                throw new PsError('typecheck');
+            }
+            $out[] = (float) $n;
         }
+
+        return $out;
     }
 
     public static function defineFont(Interpreter $vm, mixed $key, PsDict $font): PsDict
@@ -251,8 +287,8 @@ final class FontOps
             'FontBBox' => $vm->newArray([0, -200, 1000, 800]),
             'Encoding' => $vm->systemdict->vals['StandardEncoding'],
             'PaintType' => 0,
-            'BuildGlyph' => $vm->newProc([PsName::exe('pop'), PsName::exe('pop')]),
-            'BuildChar' => $vm->newProc([PsName::exe('pop'), PsName::exe('pop')]),
+            'BuildGlyph' => $vm->newProc([PsName::exe('pop'), PsName::exe('pop'), 500, 0, PsName::exe('setcharwidth')]),
+            'BuildChar' => $vm->newProc([PsName::exe('pop'), PsName::exe('pop'), 500, 0, PsName::exe('setcharwidth')]),
             'CharStrings' => $vm->newDict(1),
             'Substituted' => true,
         ];
