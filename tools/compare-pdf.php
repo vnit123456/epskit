@@ -7,7 +7,7 @@ declare(strict_types=1);
  * EPS and our PDF with a reference renderer (Ghostscript, used as a black box) at the same resolution, and
  * measures the pixel difference.
  *
- *   php tools/compare-pdf.php --gs=path/to/gswin64c.exe [--dpi=160] [--out=local/pdf] [--filter=text] <dir|file> [...]
+ *   php tools/compare-pdf.php --gs=path/to/gswin64c.exe [--dpi=160] [--out=local/pdf] [--filter=text] [--resources=DIR|none] <dir|file> [...]
  */
 
 use Epskit\EpsFile;
@@ -15,6 +15,7 @@ use Epskit\EpskitException;
 use Epskit\EpsToPdf;
 
 require __DIR__ . '/../tests/bootstrap.php';
+require __DIR__ . '/resources.php';
 ini_set('memory_limit', '1G');
 
 $gs = null;
@@ -31,6 +32,8 @@ foreach (array_slice($argv, 1) as $arg) {
         $out = substr($arg, 6);
     } elseif (str_starts_with($arg, '--filter=')) {
         $filter = substr($arg, 9);
+    } elseif (str_starts_with($arg, '--resources=')) {
+        // read by toolFontResources()
     } else {
         $paths[] = $arg;
     }
@@ -40,6 +43,7 @@ if ($gs === null || $paths === []) {
     exit(1);
 }
 @mkdir($out, 0777, true);
+$fontResources = toolFontResources($argv);
 
 $files = [];
 foreach ($paths as $p) {
@@ -78,7 +82,7 @@ foreach ($files as $path) {
         continue;
     }
     $bb = $eps->boundingBox();
-    $result = (new EpsToPdf())->convert($eps);
+    $result = (new EpsToPdf(fontResources: $fontResources))->convert($eps);
     $pdfPath = "$out/$hash.pdf";
     file_put_contents($pdfPath, $result->pdf);
     $row = ['file' => $path, 'hash' => $hash, 'complete' => $result->complete, 'ms' => $result->milliseconds,

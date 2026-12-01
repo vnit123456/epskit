@@ -7,6 +7,8 @@ use Epskit\EpsFile;
 use Epskit\EpskitException;
 use Epskit\Preview;
 use Epskit\PreviewExtractor;
+use Epskit\Render\Pdfium;
+use Epskit\Epskit;
 
 foreach ([__DIR__ . '/../../../autoload.php', __DIR__ . '/../vendor/autoload.php'] as $autoload) {
     if (is_file($autoload)) {
@@ -31,6 +33,8 @@ const USAGE = <<<TXT
       epskit preview <file.eps> <out.png> [--min=N]
                                                Write the best preview as PNG (long side >= N px); exit 2 if none
       epskit extract <file.eps> <dir>          Write every preview (native format and PNG) into <dir>
+      epskit thumbnail <file> <out.png|out.jpg> [--dpi=160] [--max-width=N] [--max-height=N] [--quality=90] [--page=1] [--pdfium=path]
+                                               Render an .eps, .ai or .pdf file as an image (PDFium)
 
     TXT;
 
@@ -42,9 +46,28 @@ function describe(Preview $p): array
 try {
     $cmd = $argv[1] ?? '';
     $file = $argv[2] ?? '';
-    if ($file === '' || !in_array($cmd, ['info', 'preview', 'extract'], true)) {
+    if ($file === '' || !in_array($cmd, ['info', 'preview', 'extract', 'thumbnail'], true)) {
         fwrite(STDERR, USAGE);
         exit(1);
+    }
+    if ($cmd === 'thumbnail') {
+        $out = $argv[3] ?? '';
+        if ($out === '') {
+            fwrite(STDERR, USAGE);
+            exit(1);
+        }
+        $opt = ['dpi' => '160', 'quality' => '90', 'page' => '1', 'pdfium' => null, 'max-width' => null, 'max-height' => null];
+        foreach (array_slice($argv, 4) as $a) {
+            if (preg_match('/^--(dpi|quality|page|pdfium|max-width|max-height)=(.+)$/', $a, $m) === 1) {
+                $opt[$m[1]] = $m[2];
+            }
+        }
+        $thumb = (new Epskit(Pdfium::renderer($opt['pdfium'])))->convertThumbnail($file, $out, (float) $opt['dpi'],
+            $opt['max-width'] === null ? null : (int) $opt['max-width'], $opt['max-height'] === null ? null : (int) $opt['max-height'],
+            null, (int) $opt['quality'], (int) $opt['page']);
+        echo json_encode(['source' => $thumb->source, 'width' => $thumb->width, 'height' => $thumb->height,
+            'ms' => $thumb->milliseconds, 'warnings' => $thumb->warnings()], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), PHP_EOL;
+        exit(0);
     }
     $eps = EpsFile::fromFile($file);
     $set = (new PreviewExtractor())->extract($eps);

@@ -1,15 +1,25 @@
 {
     "name": "epskit/epskit",
-    "description": "Pure-PHP toolkit for EPS files: extract embedded previews without Ghostscript (EPS to PDF conversion planned).",
+    "description": "Pure-PHP toolkit for EPS files: previews, EPS to PDF conversion, and EPS / PDF / Illustrator thumbnails with PDFium, without Ghostscript.",
     "type": "library",
     "license": "Apache-2.0",
-    "keywords": ["eps", "encapsulated", "preview", "thumbnail", "tiff", "xmp", "pdf"],
+    "keywords": [
+        "eps",
+        "encapsulated",
+        "postscript",
+        "preview",
+        "thumbnail",
+        "pdf",
+        "illustrator",
+        "pdfium"
+    ],
     "require": {
         "php": ">=8.1",
         "ext-zlib": "*"
     },
     "suggest": {
-        "ext-gd": "Needed to convert JPEG previews (XMP thumbnails, Photoshop JPEG data) to PNG"
+        "ext-gd": "Needed to convert JPEG previews to PNG and to write images rendered through FFI",
+        "ext-ffi": "Fast in-process PDF rendering with the bundled PDFium library (otherwise the bundled pdfium-cli program is used)"
     },
     "autoload": {
         "psr-4": {
@@ -21,7 +31,9 @@
             "Epskit\\Tests\\": "tests/"
         }
     },
-    "bin": ["bin/epskit"],
+    "bin": [
+        "bin/epskit"
+    ],
     "scripts": {
         "test": "php tests/run.php"
     }

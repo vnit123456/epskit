@@ -58,7 +58,12 @@ final class PdfTest extends TestCase
     public function testStrokeIsWrittenInUserSpace(): void
     {
         $c = self::content(self::convert('2 2 scale 3 setlinewidth 1 setlinecap [2 1] 0 setdash 0 0 moveto 10 10 lineto stroke')->pdf);
-        $this->assertTrue(str_contains($c, "q\n2 0 0 2 0 0 cm\n3 w 1 J 0 j 10 M\n[2 1] 0 d\n0 G\n0 0 m\n10 10 l\nS\nQ\n"), 'stroke: ' . $c);
+        $this->assertTrue(str_contains($c, "q\n2 0 0 2 0 0 cm\n/SA1 gs 3 w 1 J 0 j 10 M\n[2 1] 0 d\n0 G\n0 0 m\n10 10 l\nS\nQ\n"), 'stroke: ' . $c);
+
+        // stroke adjustment (on by default, as on raster devices) goes through an ExtGState
+        $pdf = self::convert('false setstrokeadjust 0 0 moveto 10 10 lineto stroke')->pdf;
+        $this->assertTrue(str_contains(self::content($pdf), "/SA0 gs "), 'stroke adjustment off');
+        $this->assertTrue(str_contains($pdf, '/ExtGState << /SA0 << /SA false >> >>'), 'ExtGState resource');
     }
 
     public function testClipGroupsAreShared(): void
@@ -76,10 +81,45 @@ final class PdfTest extends TestCase
         $this->assertTrue(str_contains(self::content($pdf), "/CS1 cs 0.5 scn
 "), 'fill in the spot color space');
         $this->assertTrue(preg_match('/\/ColorSpace << \/CS1 \[\/Separation \/Spot \/DeviceCMYK (\d+) 0 R\] >>/', $pdf, $m) === 1, 'Separation resource');
+        $this->assertSame('<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 0.5 0 0] /N 1 >>', Fixtures::pdfObject($pdf, (int) $m[1]),
+            'a linear tint transform becomes an exponential function');
+
+        // a non-linear transform is sampled; identical transforms share one function object
+        $pdf = self::convert('[/Separation /Spot /DeviceGray {dup mul 1 exch sub}] setcolorspace 0.5 setcolor 0 0 10 10 rectfill '
+            . '[/Separation /Spot /DeviceGray {dup mul 1 exch sub}] setcolorspace 1 setcolor 10 0 10 10 rectfill')->pdf;
+        $this->assertSame(1, substr_count($pdf, '/FunctionType 0 '), 'one shared function');
+        $this->assertTrue(preg_match('/\[\/Separation \/Spot \/DeviceGray (\d+) 0 R\]/', $pdf, $m) === 1, 'Separation resource');
         $fn = Fixtures::pdfObject($pdf, (int) $m[1]);
-        $this->assertTrue(str_contains($fn, '/FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1 0 1] /Size [256]'), 'sampled tint transform: ' . $fn);
+        $this->assertTrue(str_contains($fn, '/FunctionType 0 /Domain [0 1] /Range [0 1] /Size [256]'), 'sampled tint transform: ' . $fn);
         $samples = Fixtures::pdfStream($pdf, (int) $m[1]);
-        $this->assertSame([255, 128, 0, 0], array_values(unpack('C4', $samples, 255 * 4)), 'tint 1 → C=1, M=0.5');
+        $this->assertSame([255, 191, 0], [ord($samples[0]), ord($samples[128]), ord($samples[255])], 't → 1 − t²');
+    }
+
+    /** The grey display curve sRGB(g^1.8) for renderers that map grey linearly. */
+    public function testGrayDisplayCurve(): void
+    {
+        $convert = static fn (string $body): string => (new EpsToPdf(grayGamma: 1.8))->convert(self::eps($body))->pdf;
+        $this->assertTrue(str_contains(self::content($convert('0.4 setgray 0 0 10 10 rectfill')), "0.4756 g\n"), 'fill value through the curve (0.4^1.8 in sRGB)');
+        $this->assertTrue(str_contains(self::content(self::convert('0.4 setgray 0 0 10 10 rectfill')->pdf), "0.4 g\n"), 'unchanged by default');
+
+        $pdf = $convert('gsave 10 10 scale 2 1 8 [2 0 0 1 0 0] <00ff> image grestore');
+        $this->assertTrue(str_contains($pdf, '/ColorSpace [/Indexed /DeviceGray 255 <00'), 'grey image samples kept, curve in an Indexed table');
+        $this->assertTrue(!str_contains($pdf, '/Decode'), 'Decode folded into the table');
+
+        $pdf = $convert('<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 10 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >> shfill');
+        $this->assertTrue(str_contains($pdf, '/ColorSpace [/Separation /EpskitGray /DeviceGray '), 'grey shading through a Separation');
+    }
+
+    /** Caches are per object, not per object id (ids of freed objects are reused). */
+    public function testShadingsWithReusedObjectIds(): void
+    {
+        $sh = static fn (float $c) => "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 10 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [$c] /C1 [$c] /N 1 >> >> shfill\n";
+        $code = '';
+        for ($i = 0; $i < 20; $i++) {
+            $code .= 'gsave ' . $sh($i / 20) . "grestore\n";
+        }
+        $pdf = self::convert($code)->pdf;
+        $this->assertSame(20, preg_match_all('/\/ShadingType 2 /', $pdf), 'one shading object per shading');
     }
 
     public function testErrorsStillProduceAPdf(): void

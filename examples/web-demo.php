@@ -14,6 +14,7 @@ use Epskit\EpskitException;
 use Epskit\EpsToPdf;
 use Epskit\Preview;
 use Epskit\PreviewExtractor;
+use Epskit\PostScript\FontResources;
 use Epskit\PostScript\Interpreter;
 use Epskit\PostScript\NullDevice;
 
@@ -38,6 +39,17 @@ if (!in_array($_SERVER['REMOTE_ADDR'] ?? '', ['127.0.0.1', '::1'], true)) {
 }
 ini_set('memory_limit', '1024M');
 set_time_limit(120);
+
+/**
+ * CMaps and substitute fonts for text whose font is not embedded: the bundled CMaps with the fonts of this
+ * computer, or a folder named by EPSKIT_RESOURCES (Adobe's cmap-resources and fonts/NotoSansCJKjp-Regular.otf).
+ */
+function demoFontResources(): FontResources
+{
+    $dir = getenv('EPSKIT_RESOURCES');
+
+    return is_string($dir) && is_dir($dir) ? FontResources::fromFolder($dir, ['Adobe-Japan1' => 'fonts/NotoSansCJKjp-Regular.otf']) : FontResources::default();
+}
 
 const CMS_DPI = 160; // resolution a content management system might use to render EPS at native size
 
@@ -103,7 +115,7 @@ function analyse(string $data, string $name): array
         $ps = substr($ps, 0, $last[1] + strlen($last[0]));
     }
     $device = new NullDevice();
-    $vm = new Interpreter($device);
+    $vm = new Interpreter($device, fontResources: demoFontResources());
     $t0 = microtime(true);
     $ok = $vm->run($ps);
     $r['ps'] = [
@@ -111,8 +123,8 @@ function analyse(string $data, string $name): array
         'device' => $device->counts, 'failure' => $vm->failure, 'warnings' => array_values($vm->warnings),
     ];
 
-    // 4. EPS → PDF (everything except text in fonts that are not embedded).
-    $pdf = (new EpsToPdf())->convert($eps);
+    // 4. EPS → PDF (missing Japanese fonts drawn with the substitute font when resources are available).
+    $pdf = (new EpsToPdf(fontResources: demoFontResources()))->convert($eps);
     $r['pdf'] = ['data' => $pdf->pdf, 'complete' => $pdf->complete, 'failure' => $pdf->failure,
         'warnings' => $pdf->warnings, 'counts' => $pdf->counts, 'ms' => $pdf->milliseconds];
 
@@ -283,7 +295,7 @@ if ($best !== null) {
     file_put_contents('D:/path/file.png', $best->toPng());
 }
 
-// EPS → PDF (chưa có chữ dùng font không nhúng)
+// EPS → PDF; font không nhúng được vẽ bằng font thay thế (CMap có sẵn trong gói + font của máy)
 $result = (new Epskit\EpsToPdf())->convert($eps);
 file_put_contents('D:/path/file.pdf', $result->pdf);</pre>
 </div>

@@ -21,8 +21,13 @@ final class Type1Glyphs
     private const MAX_DEPTH = 10;
     private const MAX_OPS = 100_000;
 
-    /** @var array<string, array{path: list<array>, width: array{float, float}}> */
-    private static array $cache = [];
+    /**
+     * Glyphs per CharStrings dictionary. A WeakMap, not object ids: an id is reused by a new object once
+     * the old one is freed, which would return another font's glyphs.
+     *
+     * @var \WeakMap<PsDict, array<string, array{path: list<array>, width: array{float, float}}>>|null
+     */
+    private static ?\WeakMap $cache = null;
 
     /**
      * @return array{path: list<array>, width: array{float, float}}|null null when the glyph has no charstring
@@ -33,9 +38,10 @@ final class Type1Glyphs
         if (!$charStrings instanceof PsDict) {
             return null;
         }
-        $key = spl_object_id($charStrings) . "\0" . $name;
-        if (isset(self::$cache[$key])) {
-            return self::$cache[$key];
+        self::$cache ??= new \WeakMap();
+        $glyphs = self::$cache[$charStrings] ?? [];
+        if (isset($glyphs[$name])) {
+            return $glyphs[$name];
         }
         $cs = $charStrings->vals[$name] ?? null;
         if (!$cs instanceof PsString) {
@@ -45,13 +51,28 @@ final class Type1Glyphs
         $lenIV = $private instanceof PsDict && is_int($private->vals['lenIV'] ?? null) ? $private->vals['lenIV'] : 4;
         $subrs = $private instanceof PsDict && ($private->vals['Subrs'] ?? null) instanceof PsArray ? $private->vals['Subrs'] : null;
 
-        $state = new Type1State();
-        self::run(self::decrypt($cs->value(), $lenIV), $state, $subrs, $lenIV, 0, $font, $vm);
-        if (count(self::$cache) > 20000) {
-            self::$cache = [];
+        $g = self::charstring($vm, $font, $cs->value(), $subrs, $lenIV);
+        if (count($glyphs) > 5000) {
+            $glyphs = [];
         }
+        $glyphs[$name] = $g;
+        self::$cache[$charStrings] = $glyphs;
 
-        return self::$cache[$key] = ['path' => $state->path, 'width' => [$state->wx, $state->wy]];
+        return $g;
+    }
+
+    /**
+     * Outline and advance width of one encrypted charstring.
+     *
+     * @param PsArray|list<string>|null $subrs the Private Subrs (encrypted like the charstring)
+     * @return array{path: list<array>, width: array{float, float}}
+     */
+    public static function charstring(Interpreter $vm, PsDict $font, string $encrypted, PsArray|array|null $subrs, int $lenIV): array
+    {
+        $state = new Type1State();
+        self::run(self::decrypt($encrypted, $lenIV), $state, $subrs, $lenIV, 0, $font, $vm);
+
+        return ['path' => $state->path, 'width' => [$state->wx, $state->wy]];
     }
 
     /** Charstring decryption: r = 4330, c1 = 52845, c2 = 22719; the first lenIV bytes are discarded. */
@@ -72,7 +93,8 @@ final class Type1Glyphs
         return substr($out, $lenIV);
     }
 
-    private static function run(string $code, Type1State $s, ?PsArray $subrs, int $lenIV, int $depth, PsDict $font, Interpreter $vm): bool
+    /** @param PsArray|list<string>|null $subrs */
+    private static function run(string $code, Type1State $s, PsArray|array|null $subrs, int $lenIV, int $depth, PsDict $font, Interpreter $vm): bool
     {
         if ($depth > self::MAX_DEPTH) {
             throw new PsError('invalidfont', 'charstring subroutines nested too deeply');
@@ -159,14 +181,12 @@ final class Type1Glyphs
                     return false;
                 case 10: // callsubr
                     $n = (int) array_pop($st);
-                    if ($subrs === null || $n < 0 || $n >= $subrs->len) {
+                    $sub = $subrs instanceof PsArray ? ($n >= 0 && $n < $subrs->len ? $subrs->get($n) : null) : ($subrs[$n] ?? null);
+                    $sub = $sub instanceof PsString ? $sub->value() : $sub;
+                    if (!is_string($sub)) {
                         throw new PsError('invalidfont', 'bad subroutine ' . $n);
                     }
-                    $sub = $subrs->get($n);
-                    if (!$sub instanceof PsString) {
-                        throw new PsError('invalidfont');
-                    }
-                    if (!self::run(self::decrypt($sub->value(), $lenIV), $s, $subrs, $lenIV, $depth + 1, $font, $vm)) {
+                    if (!self::run(self::decrypt($sub, $lenIV), $s, $subrs, $lenIV, $depth + 1, $font, $vm)) {
                         return false; // endchar inside a subroutine
                     }
                     break;

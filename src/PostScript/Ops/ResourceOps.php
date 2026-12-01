@@ -5,13 +5,16 @@ declare(strict_types=1);
 namespace Epskit\PostScript\Ops;
 
 use Epskit\PostScript\Access;
+use Epskit\PostScript\Fonts\CidFonts;
 use Epskit\PostScript\Interpreter;
 use Epskit\PostScript\LoopFrame;
 use Epskit\PostScript\PsArray;
 use Epskit\PostScript\PsDict;
 use Epskit\PostScript\PsError;
+use Epskit\PostScript\PsFile;
 use Epskit\PostScript\PsName;
 use Epskit\PostScript\PsString;
+use Epskit\PostScript\Signal;
 
 /**
  * Named resources (PLRM 3.9): categories hold instances; Font resources are the font directories.
@@ -27,6 +30,8 @@ final class ResourceOps
 
     /** @var array<int, list<int>> counts given to begin… CMap operators, per interpreter */
     private static array $cmapCounts = [];
+    /** @var array<string, true> CMap files being loaded (a file that uses itself is not loaded again) */
+    private static array $loading = [];
 
     public static function install(Interpreter $vm): void
     {
@@ -170,13 +175,19 @@ final class ResourceOps
         return $instance;
     }
 
-    /** findresource; Font falls back to a substitute font, other categories raise undefinedresource. */
+    /**
+     * findresource; Font falls back to a substitute font, CIDFont to the configured substitute CIDFont,
+     * other categories raise undefinedresource.
+     */
     public static function find(Interpreter $vm, mixed $key, string $category): mixed
     {
         if ($category === 'Font') {
             return FontOps::findFont($vm, $key);
         }
         $r = self::tryFind($vm, $key, $category);
+        if ($r === null && $category === 'CIDFont') {
+            $r = self::substituteCidFont($vm, Interpreter::key($key), null);
+        }
         if ($r === null) {
             throw new PsError('undefinedresource', $category . ' ' . Interpreter::key($key));
         }
@@ -197,7 +208,66 @@ final class ResourceOps
             throw new PsError('undefined', 'resource category ' . $category);
         }
 
-        return $vm->resources[$category]->vals[$k] ?? null;
+        $r = $vm->resources[$category]->vals[$k] ?? null;
+        if ($r === null && $category === 'CMap' && ($key instanceof PsName || $key instanceof PsString)) {
+            $r = self::loadCMap($vm, $k);
+        }
+
+        return $r;
+    }
+
+    /**
+     * A CIDFont standing in for one that is not available, drawn with the substitute font configured for
+     * its character collection ("Adobe-Japan1"; null: the first one configured); null when there is none.
+     */
+    public static function substituteCidFont(Interpreter $vm, string $name, ?string $collection): ?PsDict
+    {
+        $sub = $vm->fontResources->cidSubstitute($collection, $name);
+        if ($sub === null) {
+            return null;
+        }
+        $vm->warnings['font:' . $name] = 'font substituted: ' . $name . ' (drawn with ' . basename($sub->fontFile) . ')';
+        [$registry, $ordering] = $collection !== null && str_contains($collection, '-') ? explode('-', $collection, 2) : ['Adobe', 'Japan1'];
+        $font = CidFonts::substitute($vm, $name, $sub, $registry, $ordering);
+        self::define($vm, PsName::lit($name), $font, 'CIDFont');
+
+        return $font;
+    }
+
+    /** Runs a predefined CMap file from the configured folders; it defines the CMap resource. */
+    private static function loadCMap(Interpreter $vm, string $name): mixed
+    {
+        if (isset(self::$loading[$name])) {
+            return null;
+        }
+        $source = $vm->fontResources->cmapSource($name);
+        if ($source === null) {
+            return null;
+        }
+        $file = PsFile::fromString($source, $name);
+        $file->exec = true;
+        $savedGlobal = $vm->global;
+        $savedO = $vm->o;
+        $depth = count($vm->d);
+        self::$loading[$name] = true;
+        $vm->global = true; // like a resource from disk: not undone by restore
+        try {
+            $vm->callProc($file);
+        } catch (Signal $s) {
+            if ($s->kind !== Signal::STOP) {
+                throw $s;
+            }
+            $vm->warnings['cmap:' . $name] = 'CMap file could not be loaded: ' . $name;
+        } finally {
+            unset(self::$loading[$name]);
+            $vm->global = $savedGlobal;
+            $vm->o = $savedO;
+            if (count($vm->d) > $depth) {
+                array_splice($vm->d, $depth);
+            }
+        }
+
+        return $vm->resources['CMap']->vals[$name] ?? null;
     }
 
     /** The CIDInit procedure set: operators that build CMap dictionaries (PLRM 5.11.4). */
@@ -246,12 +316,38 @@ final class ResourceOps
                 $vm->dictPut($cur, PsName::lit($key), $vm->newArray($all));
             }, $d);
         }
+        // (Binary|Hex) count StartData: reads the CIDFont's binary data (subroutines, CIDMap, charstrings)
+        // that follows in the current file, stores it as GlyphData, defines the CIDFont resource and
+        // ends the CIDFont and CIDInit dictionaries, i.e.
+        //   /GlyphData data def CIDFontName currentdict /CIDFont defineresource pop end end
         $vm->op('StartData', static function () use ($vm): void {
             $count = $vm->popInt();
-            $vm->popString();
-            $f = $vm->currentFile();
-            $data = $f?->read($count) ?? '';
-            $vm->dictPut($vm->currentDict(), PsName::lit('GlyphData'), $vm->newString($data));
+            $type = $vm->pop();
+            $mode = $type instanceof PsString ? $type->value() : ($type instanceof PsName ? $type->name : throw new PsError('typecheck'));
+            if ($count < 0) {
+                throw new PsError('rangecheck');
+            }
+            if ($count > $vm->limits->stringLength) {
+                throw new PsError('limitcheck', 'CIDFont data too long');
+            }
+            if (count($vm->d) < 5) {
+                throw new PsError('dictstackunderflow');
+            }
+            $font = $vm->currentDict();
+            $name = $font->vals['CIDFontName'] ?? throw new PsError('invalidfont', 'StartData without CIDFontName');
+            $f = $vm->currentFile() ?? throw new PsError('ioerror');
+            $data = match ($mode) {
+                'Hex' => FileOps::readHex($f, $count),
+                'Binary' => $f->read($count),
+                default => throw new PsError('rangecheck', 'StartData type ' . $mode),
+            };
+            if (strlen($data) < $count) {
+                throw new PsError('ioerror', 'CIDFont data ends early');
+            }
+            $vm->dictPut($font, PsName::lit('GlyphData'), $vm->newString($data));
+            self::define($vm, $name, $font, 'CIDFont');
+            array_pop($vm->d);
+            array_pop($vm->d);
         }, $d);
         $d->access = Access::READ_ONLY;
 

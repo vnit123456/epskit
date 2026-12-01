@@ -6,7 +6,7 @@ declare(strict_types=1);
  * Internal check of the PostScript interpreter on local sample folders (never committed):
  * runs the PostScript section of every EPS / PostScript file and reports where it stops.
  *
- *   php tools/run-ps.php [--out=local/ps-report.json] [--filter=substring] <dir|file> [...]
+ *   php tools/run-ps.php [--out=local/ps-report.json] [--filter=substring] [--resources=DIR|none] <dir|file> [...]
  */
 
 use Epskit\EpsFile;
@@ -15,6 +15,7 @@ use Epskit\PostScript\Interpreter;
 use Epskit\PostScript\NullDevice;
 
 require __DIR__ . '/../tests/bootstrap.php';
+require __DIR__ . '/resources.php';
 ini_set('memory_limit', '1G');
 
 $out = __DIR__ . '/../local/ps-report.json';
@@ -25,6 +26,8 @@ foreach (array_slice($argv, 1) as $arg) {
         $out = substr($arg, 6);
     } elseif (str_starts_with($arg, '--filter=')) {
         $filter = substr($arg, 9);
+    } elseif (str_starts_with($arg, '--resources=')) {
+        // read by toolFontResources()
     } else {
         $paths[] = $arg;
     }
@@ -43,6 +46,7 @@ foreach ($paths as $p) {
     }
 }
 
+$fontResources = toolFontResources($argv);
 $seen = [];
 $rows = [];
 $summary = ['files' => 0, 'ok' => 0, 'setupOk' => 0, 'errors' => []];
@@ -74,7 +78,7 @@ foreach ($files as $path) {
     $boundary = $endSetup !== false ? $endSetup : ($endProlog !== false ? $endProlog : 0);
 
     $device = new NullDevice();
-    $vm = new Interpreter($device);
+    $vm = new Interpreter($device, fontResources: $fontResources);
     $vm->traceErrors = true;
     $t0 = microtime(true);
     $ok = $vm->run($ps);

@@ -413,7 +413,7 @@ final class GraphicsOps
         $gs->miterLimit = 10.0;
         $gs->dash = [];
         $gs->dashOffset = 0.0;
-        $gs->strokeAdjust = false;
+        $gs->strokeAdjust = true;
     }
 
     /** @return array{float, float, float, float, float, float} device space is PostScript points */

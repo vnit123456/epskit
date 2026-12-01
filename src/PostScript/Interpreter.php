@@ -73,6 +73,7 @@ final class Interpreter
     public function __construct(
         ?Device $device = null,
         public readonly Limits $limits = new Limits(),
+        public readonly FontResources $fontResources = new FontResources(),
     ) {
         $this->device = $device ?? new NullDevice();
         $this->deadline = microtime(true) + $limits->seconds;

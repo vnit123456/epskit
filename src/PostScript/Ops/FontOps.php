@@ -6,6 +6,8 @@ namespace Epskit\PostScript\Ops;
 
 use Epskit\PostScript\Access;
 use Epskit\PostScript\Encodings;
+use Epskit\PostScript\Fonts\OpenTypeFont;
+use Epskit\PostScript\Fonts\SubstituteFonts;
 use Epskit\PostScript\Fonts\Text;
 use Epskit\PostScript\Interpreter;
 use Epskit\PostScript\LoopFrame;
@@ -95,13 +97,7 @@ final class FontOps
                     $desc[] = $r;
                 }
             }
-            $d = $vm->newDict(8);
-            $d->vals = [
-                'FontType' => 0, 'FMapType' => 9, 'CMap' => $cmap, 'FDepVector' => $vm->newArray($desc),
-                'Encoding' => $vm->newArray(array_keys($desc)), 'FontMatrix' => $vm->newArray([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
-                'FontName' => $key instanceof PsName ? $key : PsName::lit(Interpreter::key($key)),
-            ];
-            $vm->push(self::defineFont($vm, $key, $d));
+            $vm->push(self::compose($vm, $key, $cmap, $desc));
         });
 
         // Text painting (Text renders Type 1 and Type 3 glyphs as filled outlines).
@@ -145,16 +141,13 @@ final class FontOps
                         $disp[] = $axes === 'x' ? [$n, 0.0] : [0.0, $n];
                     }
                 }
-                if (count($disp) < $s->len) {
-                    throw new PsError('rangecheck');
-                }
                 Text::show($vm, $s->value(), Text::PAINT, ['xshow' => $disp]);
             });
         }
         $vm->op('glyphshow', static function () use ($vm): void {
             $g = $vm->pop();
-            $name = $g instanceof PsName ? $g->name : (is_int($g) ? (string) $g : throw new PsError('typecheck'));
-            Text::show($vm, '', Text::PAINT, ['glyphs' => [$name]]);
+            $sel = $g instanceof PsName ? $g->name : (is_int($g) ? $g : throw new PsError('typecheck'));
+            Text::show($vm, '', Text::PAINT, ['glyphs' => [$sel]]);
         });
         $vm->op('stringwidth', static function () use ($vm): void {
             $s = $vm->popString();
@@ -174,9 +167,9 @@ final class FontOps
                 throw new PsError('invalidfont');
             }
             $entries = [];
-            for ($i = 0; $i < $s->len; $i++) {
-                [$wx, $wy] = Text::charWidth($vm, $s->byteAt($i));
-                $entries[] = [[$s->byteAt($i), $wx, $wy], 0];
+            foreach (Text::split($vm, $s->value()) as [$code, $bytes]) {
+                [$wx, $wy] = Text::charWidth($vm, $bytes);
+                $entries[] = [[$code, $wx, $wy], 0];
             }
             $vm->pushFrame(new LoopFrame(LoopFrame::FORALL_LIST, $proc, $entries, null));
         });
@@ -262,6 +255,22 @@ final class FontOps
         return $font;
     }
 
+    /** A Type 0 font (FMapType 9) made of a CMap and CIDFonts or base fonts, as composefont defines it. */
+    public static function compose(Interpreter $vm, mixed $key, PsDict $cmap, array $desc): PsDict
+    {
+        $d = $vm->newDict(8);
+        $d->vals = [
+            'FontType' => 0, 'FMapType' => 9, 'CMap' => $cmap, 'FDepVector' => $vm->newArray($desc),
+            'Encoding' => $vm->newArray(array_keys($desc)), 'FontMatrix' => $vm->newArray([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            'FontName' => $key instanceof PsName ? $key : PsName::lit(Interpreter::key($key)),
+        ];
+        if (is_int($cmap->vals['WMode'] ?? null)) {
+            $d->vals['WMode'] = $cmap->vals['WMode'];
+        }
+
+        return self::defineFont($vm, $key, $d);
+    }
+
     public static function findFont(Interpreter $vm, mixed $key): PsDict
     {
         $k = Interpreter::key($key);
@@ -269,9 +278,78 @@ final class FontOps
         if ($font instanceof PsDict) {
             return $font;
         }
+        $composite = self::composeByName($vm, $key, $k);
+        if ($composite !== null) {
+            return $composite;
+        }
+        $file = $vm->fontResources->baseFontFile($k);
+        if ($file !== null) {
+            try {
+                $font = SubstituteFonts::create($vm, $k, OpenTypeFont::load($file));
+                $vm->warnings['font:' . $k] = 'font substituted: ' . $k . ' (drawn with ' . basename($file) . ')';
+
+                return self::defineFont($vm, $key, $font);
+            } catch (\RuntimeException) {
+                // unreadable font file: fall back to the placeholder
+            }
+        }
         $vm->warnings['font:' . $k] = 'font substituted: ' . $k;
 
         return self::defineFont($vm, $key, self::placeholder($vm, $k));
+    }
+
+    /**
+     * A font name made of a CIDFont name and a CMap name ("KozGoPr6N-Regular-90ms-RKSJ-H") names the
+     * composite of the two (PLRM 5.11.1). The CMap must be available (in the file or the configured
+     * folders); the CIDFont is the file's own or the substitute for the CMap's character collection.
+     */
+    private static function composeByName(Interpreter $vm, mixed $key, string $name): ?PsDict
+    {
+        for ($i = strpos($name, '-'); $i !== false; $i = strpos($name, '-', $i + 1)) {
+            $cmapName = substr($name, $i + 1);
+            $cidName = substr($name, 0, $i);
+            $cidFont = ResourceOps::tryFind($vm, PsName::lit($cidName), 'CIDFont');
+            // Without the CIDFont, only horizontal / vertical encoding CMaps make a composite name:
+            // "Times-Roman" is a base font, not the CIDFont "Times" with the CMap "Roman".
+            if ($cmapName === '' || (!$cidFont instanceof PsDict && preg_match('/(?:^|-)[HV]$/D', $cmapName) !== 1)) {
+                continue;
+            }
+            $cmap = ResourceOps::tryFind($vm, PsName::lit($cmapName), 'CMap');
+            if (!$cmap instanceof PsDict) {
+                continue;
+            }
+            if (!$cidFont instanceof PsDict) {
+                $cidFont = ResourceOps::substituteCidFont($vm, $cidName, self::collection($cmap));
+                if ($cidFont === null) {
+                    return null;
+                }
+                $vm->warnings['font:' . $name] = $vm->warnings['font:' . $cidName];
+                unset($vm->warnings['font:' . $cidName]);
+            }
+
+            return self::compose($vm, $key, $cmap, [$cidFont]);
+        }
+
+        return null;
+    }
+
+    /** "Registry-Ordering" of a CMap, or null for Identity and unknown collections. */
+    private static function collection(PsDict $cmap): ?string
+    {
+        $info = $cmap->vals['CIDSystemInfo'] ?? null;
+        if ($info instanceof PsArray && $info->len > 0) {
+            $info = $info->get(0);
+        }
+        if (!$info instanceof PsDict) {
+            return null;
+        }
+        $r = $info->vals['Registry'] ?? null;
+        $o = $info->vals['Ordering'] ?? null;
+        if (!$r instanceof PsString || !$o instanceof PsString || $o->value() === 'Identity') {
+            return null;
+        }
+
+        return $r->value() . '-' . $o->value();
     }
 
     /** A Type 3 font without glyphs, standing in for a font that is not available. */

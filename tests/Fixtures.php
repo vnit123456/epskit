@@ -381,6 +381,158 @@ final class Fixtures
     }
 
     /**
+     * PostScript that defines CID-keyed test fonts and CMaps:
+     *  - CMap /Test-H: one-byte codes 00–7F and two-byte codes 8140–9FFC; "A" → CID 1, "B" → CID 2,
+     *    8140–817E → CIDs 100…, 00–1F unmapped (notdefrange → CID 3); /Test-V uses it in writing mode 1;
+     *  - CIDFont /TestCID (GlyphDirectory, as incrementally downloaded fonts): CID 0 empty (width 1000),
+     *    1 = 300-unit square (width 500), 2 = bar through a Private Subrs subroutine (width 250),
+     *    3 = small square (width 300), 100 = square;
+     *  - CIDFont /TestCIDData: the same CIDs 0–2 in GlyphData with a CIDMap and a SubrMap, read by
+     *    "(Hex) n StartData" or "(Binary) n StartData".
+     */
+    public static function cidFontProgram(bool $binary = false): string
+    {
+        $hex = static fn (string $s) => '<' . strtoupper(bin2hex($s)) . '>';
+        $notdef = self::charstring([0, 1000, 'hsbw', 'endchar']);
+        $square = self::charstring([0, 500, 'hsbw', 100, 100, 'rmoveto', 300, 'hlineto', 300, 'vlineto', -300, 'hlineto', 'closepath', 'endchar']);
+        $bar = self::charstring([0, 250, 'hsbw', 0, 'callsubr', 'endchar']);
+        $small = self::charstring([0, 300, 'hsbw', 0, 0, 'rmoveto', 100, 'hlineto', 100, 'vlineto', -100, 'hlineto', 'closepath', 'endchar']);
+        $sub = self::charstring([50, 0, 'rmoveto', 100, 'hlineto', 700, 'vlineto', -100, 'hlineto', 'closepath', 'return']);
+        $info = "/CIDSystemInfo 3 dict dup begin /Registry (Test) def /Ordering (Two) def /Supplement 0 def end def\n";
+
+        $ps = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n$info"
+            . "/CMapName /Test-H def /CMapType 1 def /WMode 0 def\n"
+            . "2 begincodespacerange <00> <7F> <8140> <9FFC> endcodespacerange\n"
+            . "1 begincidrange <8140> <817E> 100 endcidrange\n"
+            . "2 begincidchar <41> 1 <42> 2 endcidchar\n"
+            . "1 beginnotdefrange <00> <1F> 3 endnotdefrange\n"
+            . "endcmap CMapName currentdict /CMap defineresource pop end end\n"
+            . "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n$info"
+            . "/CMapName /Test-V def /CMapType 1 def /WMode 1 def /Test-H usecmap\n"
+            . "endcmap CMapName currentdict /CMap defineresource pop end end\n";
+
+        $fd = "/FDArray [ << /FontType 1 /FontMatrix [0.001 0 0 0.001 0 0] /PaintType 0 /Private %s >> ] def\n";
+        $ps .= "/CIDInit /ProcSet findresource begin\n20 dict begin\n/CIDFontName /TestCID def /CIDFontType 0 def\n$info"
+            . "/FontBBox [0 0 1000 1000] def /FontMatrix [1 0 0 1 0 0] def /CIDCount 200 def /CIDMapOffset 0 def /FDBytes 1 def /GDBytes 2 def\n"
+            . sprintf($fd, "<< /lenIV 4 /Subrs [{$hex($sub)}] >>")
+            . "/GlyphDirectory 8 dict dup begin\n";
+        foreach ([0 => $notdef, 1 => $square, 2 => $bar, 3 => $small, 100 => $square] as $cid => $cs) {
+            $ps .= "$cid {$hex("\0" . $cs)} def\n";
+        }
+        $ps .= "end def\n(Binary) 0 StartData\n";
+
+        // GlyphData: CIDMap (4 entries of FD byte + 2-byte offset), SubrMap (2 × 2 bytes), subr, charstrings
+        $glyphs = [$notdef, $square, $bar];
+        $start = 12 + 4 + strlen($sub);
+        $offsets = [$start];
+        foreach ($glyphs as $g) {
+            $offsets[] = end($offsets) + strlen($g);
+        }
+        $data = '';
+        foreach ($offsets as $o) {
+            $data .= "\0" . pack('n', $o);
+        }
+        $data .= pack('nn', 16, 16 + strlen($sub)) . $sub . implode('', $glyphs);
+        $ps .= "/CIDInit /ProcSet findresource begin\n20 dict begin\n/CIDFontName /TestCIDData def /CIDFontType 0 def\n$info"
+            . "/FontBBox [0 0 1000 1000] def /FontMatrix [1 0 0 1 0 0] def /CIDCount 3 def /CIDMapOffset 0 def /FDBytes 1 def /GDBytes 2 def\n"
+            . sprintf($fd, '<< /lenIV 4 /SubrMapOffset 12 /SDBytes 2 /SubrCount 1 >>')
+            . ($binary ? '(Binary) ' . strlen($data) . " StartData $data\n" : '(Hex) ' . strlen($data) . " StartData\n" . chunk_split(bin2hex($data), 64, "\n"));
+
+        return $ps . "/TestType0 /Test-H [/TestCID] composefont pop\n/TestType0V /Test-V [/TestCID] composefont pop\n";
+    }
+
+    /**
+     * A small OpenType font with CFF outlines: glyph 1 (U+0041) is a 300-unit square from (100, 100),
+     * advance 600, written with hints, a hint mask and a width argument as Type 2 charstrings may be.
+     */
+    public static function otf(): string
+    {
+        $index = static function (array $items): string {
+            if ($items === []) {
+                return "\0\0";
+            }
+            $out = pack('nC', count($items), 4);
+            $off = 1;
+            $offs = pack('N', $off);
+            foreach ($items as $it) {
+                $off += strlen($it);
+                $offs .= pack('N', $off);
+            }
+
+            return $out . $offs . implode('', $items);
+        };
+        // Type 2: 550 (width) 0 50 hstem, hintmask (1 byte), 100 100 rmoveto, 300 hlineto, 300 vlineto, -300 hlineto, endchar
+        $t2 = static fn (int $v): string => $v >= -107 && $v <= 107 ? chr($v + 139)
+            : ($v > 0 ? chr(intdiv($v - 108, 256) + 247) . chr(($v - 108) % 256) : chr(intdiv(-$v - 108, 256) + 251) . chr((-$v - 108) % 256));
+        $glyph = $t2(550) . $t2(0) . $t2(50) . "\x01" . "\x13\x80" . $t2(100) . $t2(100) . "\x15" . $t2(300) . "\x06" . $t2(300) . "\x07" . $t2(-300) . "\x06" . "\x0e";
+        $charStrings = $index(["\x0e", $glyph]);
+        $int = static fn (int $v): string => "\x1d" . pack('N', $v);
+        $header = "\x01\x00\x04\x04";
+        $names = $index(['Test']);
+        $topLen = strlen($index([$int(0) . "\x11" . $int(0) . $int(0) . "\x12"]));
+        $strings = $index([]);
+        $gsubrs = $index([]);
+        $csOffset = strlen($header) + strlen($names) + $topLen + strlen($strings) + strlen($gsubrs);
+        $privOffset = $csOffset + strlen($charStrings);
+        $top = $index([$int($csOffset) . "\x11" . $int(0) . $int($privOffset) . "\x12"]);
+        $cff = $header . $names . $top . $strings . $gsubrs . $charStrings;
+
+        $cmapSub = pack('nnnnnnn', 4, 32, 0, 4, 4, 1, 0) . pack('nn', 0x41, 0xFFFF) . "\0\0" . pack('nn', 0x41, 0xFFFF)
+            . pack('nn', (1 - 0x41) & 0xFFFF, 1) . pack('nn', 0, 0);
+        $tables = [
+            'CFF ' => $cff,
+            'cmap' => pack('nn', 0, 1) . pack('nnN', 3, 1, 12) . $cmapSub,
+            'head' => str_pad(substr(str_repeat("\0", 18) . pack('n', 1000), 0, 20), 54, "\0"),
+            'hhea' => str_pad(str_repeat("\0", 34) . pack('n', 2), 36, "\0"),
+            'hmtx' => pack('nnnn', 500, 0, 600, 100),
+            'maxp' => pack('Nn', 0x5000, 2),
+        ];
+        $out = 'OTTO' . pack('nnnn', count($tables), 0, 0, 0);
+        $offset = 12 + 16 * count($tables);
+        $body = '';
+        foreach ($tables as $tag => $t) {
+            $out .= $tag . pack('NNN', 0, $offset + strlen($body), strlen($t));
+            $body .= str_pad($t, (strlen($t) + 3) & ~3, "\0");
+        }
+
+        return $out . $body;
+    }
+
+    /**
+     * A small TrueType font (2048 units per em): glyph 1 (U+0041, advance 1100) is a quarter-rounded
+     * square (0,0)–(1024,1024) with one off-curve point; glyph 2 (U+0042, advance 700) is a composite of
+     * glyph 1 scaled by 0.5 and moved by (100, 0). With $collection, the font is wrapped in a .ttc.
+     */
+    public static function ttf(bool $collection = false): string
+    {
+        $simple = pack('n*', 1, 0, 0, 1024, 1024, 3, 0) . "\x01\x01\x00\x01"
+            . pack('n*', 0, 1024, 0, (-1024) & 0xFFFF) . pack('n*', 0, 0, 1024, 0);
+        $simple .= strlen($simple) % 2 ? "\0" : '';
+        $composite = pack('n*', 0xFFFF, 50, 0, 562, 512) . pack('n*', 0x0B, 1, 100, 0, 0x2000);
+        $tables = [
+            'cmap' => pack('nn', 0, 1) . pack('nnN', 3, 1, 12)
+                . pack('nnnnnnn', 4, 40, 0, 6, 4, 1, 2) . pack('nnn', 0x42, 0x42, 0xFFFF) . "\0\0" . pack('nnn', 0x41, 0x42, 0xFFFF)
+                . pack('nnn', (1 - 0x41) & 0xFFFF, (2 - 0x42) & 0xFFFF, 1) . pack('nnn', 0, 0, 0),
+            'glyf' => $simple . $composite,
+            'head' => str_pad(str_repeat("\0", 18) . pack('n', 2048), 54, "\0"),
+            'hhea' => str_pad(str_repeat("\0", 34) . pack('n', 3), 36, "\0"),
+            'hmtx' => pack('n*', 500, 0, 1100, 0, 700, 0),
+            'loca' => pack('n*', 0, 0, strlen($simple) / 2, (strlen($simple) + strlen($composite)) / 2),
+            'maxp' => pack('Nn', 0x5000, 3),
+        ];
+        $base = $collection ? 16 : 0;
+        $dir = "\0\1\0\0" . pack('nnnn', count($tables), 0, 0, 0);
+        $offset = $base + 12 + 16 * count($tables);
+        $body = '';
+        foreach ($tables as $tag => $t) {
+            $dir .= $tag . pack('NNN', 0, $offset + strlen($body), strlen($t));
+            $body .= str_pad($t, (strlen($t) + 3) & ~3, "\0");
+        }
+
+        return ($collection ? 'ttcf' . pack('NNN', 0x10000, 1, 16) : '') . $dir . $body;
+    }
+
+    /**
      * Self-made EPS files that paint images in many ways (all 100 × 100 pt, image in the middle on a grey
      * square). Used by the tests and by tools/compare-pdf.php through tools/make-image-samples.php.
      *

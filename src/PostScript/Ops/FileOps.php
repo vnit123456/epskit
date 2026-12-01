@@ -86,23 +86,7 @@ final class FileOps
             $s = $vm->popString();
             $f = $vm->popFile();
             self::writable($s);
-            $f->ensure();
-            $need = $s->len * 2;
-            $digits = '';
-            $data = $f->closed ? '' : $f->data;
-            $len = strlen($data);
-            $p = $f->pos;
-            while (strlen($digits) < $need && $p < $len) {
-                $p += strcspn($data, self::HEX, $p);
-                $take = strspn($data, self::HEX, $p, $need - strlen($digits));
-                $digits .= substr($data, $p, $take);
-                $p += $take;
-            }
-            $f->pos = $p;
-            if (strlen($digits) % 2 === 1) {
-                $digits .= '0';
-            }
-            $bytes = (string) hex2bin($digits);
+            $bytes = self::readHex($f, $s->len);
             $s->write(0, $bytes);
             $vm->o[] = $s->sub(0, strlen($bytes));
             $vm->o[] = strlen($bytes) === $s->len;
@@ -295,5 +279,31 @@ final class FileOps
         if ($s->access < Access::UNLIMITED) {
             throw new PsError('invalidaccess');
         }
+    }
+
+    /**
+     * Reads up to $count bytes written as hexadecimal digits (characters other than hex digits are
+     * skipped; an odd final digit is padded with 0), as readhexstring does.
+     */
+    public static function readHex(PsFile $f, int $count): string
+    {
+        $f->ensure();
+        $need = $count * 2;
+        $digits = '';
+        $data = $f->closed ? '' : $f->data;
+        $len = strlen($data);
+        $p = $f->pos;
+        while (strlen($digits) < $need && $p < $len) {
+            $p += strcspn($data, self::HEX, $p);
+            $take = strspn($data, self::HEX, $p, $need - strlen($digits));
+            $digits .= substr($data, $p, $take);
+            $p += $take;
+        }
+        $f->pos = $p;
+        if (strlen($digits) % 2 === 1) {
+            $digits .= '0';
+        }
+
+        return (string) hex2bin($digits);
     }
 }

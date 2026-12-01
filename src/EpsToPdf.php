@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Epskit;
 
 use Epskit\Pdf\PdfDevice;
+use Epskit\PostScript\FontResources;
 use Epskit\PostScript\Interpreter;
 use Epskit\PostScript\Limits;
 
@@ -16,13 +17,25 @@ use Epskit\PostScript\Limits;
  *   file_put_contents('art.pdf', $result->pdf);
  *
  * Written: paths, fills, strokes, clipping, colors (spot colors kept as Separation / DeviceN), images (raw, JPEG,
- * masks), smooth shadings (types 1–7), shading and tiling patterns, and text in embedded Type 1 / Type 3 fonts
- * (drawn as outlines). Not yet: text in fonts that are not embedded (listed in $result->warnings).
+ * masks), smooth shadings (types 1–7), shading and tiling patterns, and text (drawn as outlines) in embedded
+ * Type 1 / Type 3 fonts and CID-keyed fonts (Type 0 with CMaps, CIDFontType 0). Fonts that are not embedded
+ * are drawn with substitute fonts (FontResources: bundled CMaps, fonts of the computer); each substitution is
+ * listed in $result->warnings.
  */
 final class EpsToPdf
 {
-    public function __construct(private readonly Limits $limits = new Limits())
-    {
+    /**
+     * @param FontResources|null $fontResources CMaps and substitute fonts for fonts that files use without
+     *        embedding them; null: FontResources::default() (bundled CMaps, fonts found on this computer).
+     *        new FontResources() turns substitution off (such text is then not drawn).
+     * @param float|null $grayGamma write DeviceGray through the display curve sRGB(g^gamma) (1.8 is what
+     *        Adobe applications and Ghostscript show), for renderers that map grey linearly; null: unchanged
+     */
+    public function __construct(
+        private readonly Limits $limits = new Limits(),
+        private readonly ?FontResources $fontResources = null,
+        private readonly ?float $grayGamma = null,
+    ) {
     }
 
     public function convert(EpsFile $eps): PdfResult
@@ -33,8 +46,8 @@ final class EpsToPdf
             $last = end($m[0]);
             $ps = substr($ps, 0, $last[1] + strlen($last[0]));
         }
-        $device = new PdfDevice();
-        $vm = new Interpreter($device, $this->limits);
+        $device = new PdfDevice($this->grayGamma);
+        $vm = new Interpreter($device, $this->limits, $this->fontResources ?? FontResources::default());
         $device->attach($vm);
         $t0 = microtime(true);
         $ok = $vm->run($ps);

@@ -58,7 +58,7 @@ foreach ($files as $path) {
             }
         }
         $device = $pdf ? new Epskit\Pdf\PdfDevice() : new NullDevice();
-        $vm = new Interpreter($device, new Limits(operations: 2_000_000, seconds: 5.0, memoryBytes: 900 * 1024 * 1024));
+        $vm = new Interpreter($device, new Limits(operations: 2_000_000, seconds: 5.0, memoryBytes: 900 * 1024 * 1024), Epskit\PostScript\FontResources::default());
         if ($device instanceof Epskit\Pdf\PdfDevice) {
             $device->attach($vm);
         }

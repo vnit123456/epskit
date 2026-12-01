@@ -1,16 +1,105 @@
 # epskit
 
-Pure-PHP toolkit for EPS (Encapsulated PostScript-compatible) files, with no Ghostscript and no other
-external program.
+PHP toolkit for EPS (Encapsulated PostScript-compatible), PDF and Illustrator files, without Ghostscript:
+preview extraction and EPS → PDF conversion in pure PHP, and thumbnails of EPS / PDF / .ai files rendered
+with [PDFium](https://pdfium.googlesource.com/pdfium/).
 
-**Status:** early development. Preview extraction works. EPS → PDF conversion (`Epskit\EpsToPdf`) writes
-paths, fills, strokes, clipping, colors (spot colors kept), images, smooth shadings, patterns and text in
-embedded Type 1 / Type 3 fonts; fonts that are not embedded (e.g. Japanese CID fonts) are still missing.
+## Usage
 
-## What it does today
+```php
+$epskit = new Epskit\Epskit();
 
-`epskit` reads the preview images that applications store inside EPS files, without interpreting any
-PostScript code:
+// Thumbnail of an .eps, .ai or .pdf file
+$epskit->convertThumbnail('artwork.eps', 'artwork.png');      // 160 dpi: the artwork's own size
+$epskit->convertThumbnail('artwork.ai', 'artwork_s.jpg', maxWidth: 200, maxHeight: 200);
+
+// In memory
+$thumb = $epskit->convertThumbnail('artwork.pdf');
+echo $thumb->width . ' x ' . $thumb->height;
+$png = $thumb->image;                                          // PNG bytes
+
+// EPS → PDF
+$result = $epskit->convertPdf('artwork.eps', 'artwork.pdf');
+foreach ($result->warnings as $warning) {
+    echo $warning, "\n";                                       // e.g. a font that was substituted
+}
+```
+
+Only `.eps`, `.ai` and `.pdf` files are accepted; any other file, or a file whose contents do not match
+its extension, raises an `Epskit\EpskitException`:
+
+```php
+try {
+    $epskit->convertThumbnail($input, $output);
+} catch (Epskit\EpskitException $e) {
+    echo 'Cannot make a thumbnail: ' . $e->getMessage();
+}
+```
+
+Options of `convertThumbnail()`:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `dpi` | 160 | Resolution; the image has the artwork's size at this resolution |
+| `maxWidth`, `maxHeight` | none | If the image would be larger, it is made smaller to fit (aspect ratio kept, never enlarged) |
+| `format` | from the output file name, else PNG | `png` or `jpeg` |
+| `quality` | 90 | JPEG quality |
+| `page` | 1 | Page of a PDF |
+
+Command line: `vendor/bin/epskit thumbnail artwork.ai artwork.png --dpi=160 --max-width=400 --max-height=400`.
+
+## Status
+
+Early development, used internally. EPS → PDF conversion writes paths, fills, strokes, clipping, colors
+(spot colors kept), images, smooth shadings, patterns and text in embedded Type 1 / Type 3 / CID-keyed
+fonts (e.g. Japanese fonts embedded by Illustrator). Fonts that are not embedded are drawn with
+substitute fonts found on the computer (see *Fonts that are not embedded*).
+
+## Requirements
+
+- PHP 8.1 or later with `ext-zlib` and `ext-gd`.
+- `ext-ffi` (optional) for fast thumbnails: see *How thumbnails are made*.
+
+## Installation
+
+```
+composer require epskit/epskit
+```
+
+(The package is not published yet; use a path repository in the meantime.)
+
+## How thumbnails are made
+
+PDF files and Illustrator 9+ files (which are PDF files) are rendered by
+[PDFium](https://pdfium.googlesource.com/pdfium/); EPS files and Illustrator 3–8 files (PostScript) are
+first converted to PDF by `Epskit\EpsToPdf`, then rendered. The image covers the page (PDF) or the
+bounding box (EPS), on white.
+
+PDFium is bundled for Windows x64 and Linux x64 in `resources/pdfium/` (nothing else to install): the
+PDFium library and the `pdfium-cli` program ([klippa-app/pdfium-cli](https://github.com/klippa-app/pdfium-cli),
+PDFium built as WebAssembly in one executable). epskit uses the library through PHP's FFI extension when it
+is enabled (`extension=ffi` and `ffi.enable=true` in php.ini; fast, in-process), and otherwise runs the
+program (no php.ini change; about 2–3 s per image). With FFI a size limit is applied while rendering;
+with the program the image is scaled down with GD. Other platforms, or another PDFium, can be used with
+the `EPSKIT_PDFIUM` environment variable or `new Epskit\Epskit(Epskit\Render\Pdfium::renderer('/path'))`.
+Files are passed in memory, so file names in any language work.
+
+The lower-level classes behind `Epskit` are `Epskit\Thumbnailer`, `Epskit\EpsToPdf` and
+`Epskit\Render\Pdfium`.
+
+## Previews stored in EPS files
+
+Many EPS files carry a preview image that can be read without interpreting any PostScript:
+
+```php
+$eps = Epskit\EpsFile::fromFile('artwork.eps');
+$best = (new Epskit\PreviewExtractor())->extract($eps)->best(200);   // long side >= 200 px, or null
+if ($best !== null) {
+    file_put_contents('preview.png', $best->toPng());
+}
+echo $eps->dsc()->creator();            // DSC header comments, e.g. the application
+print_r($eps->boundingBox());           // [llx, lly, urx, ury] in points
+```
 
 | Source | Typical producer | Notes |
 |---|---|---|
@@ -21,61 +110,50 @@ PostScript code:
 | EPSI preview (`%%BeginPreview`) | Various | 1–8 bit grayscale |
 | WMF preview in the DOS EPS header | Some Windows apps | Listed only (not decoded) |
 
-Previews are returned best first (largest, then by source quality) and can be written as PNG.
+Command line: `vendor/bin/epskit info|preview|extract artwork.eps …` (run `vendor/bin/epskit` for help).
 
-## Requirements
+## Fonts that are not embedded
 
-- PHP 8.1 or later with `ext-zlib`.
-- `ext-gd` to convert JPEG previews to PNG (optional for everything else).
+EPS files often name fonts without embedding them: Japanese fonts such as `KozGoPr6N-Regular-90ms-RKSJ-H`
+(a CIDFont plus a CMap) or base fonts such as `Arial-BoldMT`. `EpsToPdf` draws such text with substitute
+fonts, with nothing to configure:
 
-## Installation
+- the CMaps it needs (Adobe-Japan1 and Identity, from Adobe's
+  [cmap-resources](https://github.com/adobe-type-tools/cmap-resources), BSD-3-Clause) and a CID → Unicode
+  table are bundled in `resources/`;
+- glyphs come from the fonts of the operating system: Yu Gothic or MS Gothic, Arial, Times New Roman and
+  Courier New on Windows; Noto Sans CJK and Liberation on Linux; Hiragino and Arial on macOS. A font
+  placed in `resources/fonts/` (OpenType or TrueType, e.g. Noto Sans CJK JP) is used before the system's
+  Japanese font.
 
-```
-composer require epskit/epskit
-```
-
-(The package is not published yet; use a path repository in the meantime.)
-
-## Usage
+OpenType (CFF) and TrueType fonts, including collections (`.ttc`), can be used. Other choices:
 
 ```php
-use Epskit\EpsFile;
-use Epskit\PreviewExtractor;
+use Epskit\PostScript\FontResources;
+use Epskit\PostScript\Fonts\CidSubstitute;
 
-$eps = EpsFile::fromFile('artwork.eps');
-$previews = (new PreviewExtractor())->extract($eps);
-
-$best = $previews->best(200);          // largest preview with a long side >= 200 px, or null
-if ($best !== null) {
-    file_put_contents('artwork.png', $best->toPng());
-    echo $best->source->value, ' ', $best->width, 'x', $best->height, "\n";
-}
-
-$eps->dsc()->creator();                // DSC header comments
-$eps->boundingBox();                   // [llx, lly, urx, ury] in points
-
-// EPS → PDF (work in progress, see Status)
-$result = (new Epskit\EpsToPdf())->convert($eps);
-file_put_contents('artwork.pdf', $result->pdf);
-$result->complete;                     // false when the program stopped on an error ($result->failure)
-$result->warnings;                     // features not converted yet, substituted fonts…
+$resources = new FontResources(
+    cmapDirs: [FontResources::BUNDLED . '/cmap'],
+    cidFonts: ['Adobe-Japan1' => new CidSubstitute('/opt/fonts/NotoSansCJKjp-Regular.otf',
+        FontResources::BUNDLED . '/cid2unicode/Adobe-Japan1.bin.gz', CidSubstitute::JAPAN1_HALF_WIDTH)],
+    fonts: ['Arial-BoldMT' => '/opt/fonts/arialbd.ttf'],
+    families: FontResources::systemFamilies(),         // sans / serif / mono for other base fonts
+);
+$result = (new Epskit\EpsToPdf(fontResources: $resources))->convert($eps);
+$result = (new Epskit\EpsToPdf(fontResources: new FontResources()))->convert($eps); // no substitutes
 ```
 
-Command line:
-
-```
-vendor/bin/epskit info artwork.eps
-vendor/bin/epskit preview artwork.eps artwork.png --min=200
-vendor/bin/epskit extract artwork.eps out/
-```
+With `Epskit`, pass them as `new Epskit\Epskit(fonts: $resources)`. A substitute keeps the text and its
+layout but not the original typeface; each one is listed in the warnings.
 
 ## PostScript interpreter (in progress)
 
 `Epskit\PostScript\Interpreter` is a LanguageLevel 3 interpreter written from the PostScript Language
 Reference: scanner, execution loop, error handling (`errordict`, `stopped`), save/restore, about 300
 operators, filters (ASCIIHex, ASCII85, RunLength, LZW, Flate, SubFile, ReusableStream; DCT is delimited and
-passed through), `eexec`, resources and CMaps, graphics state, paths, colors, Type 1 charstrings and Type 3
-fonts. Painting operations go to a `Device`; `Epskit\Pdf\PdfDevice` writes them as one PDF page.
+passed through), `eexec`, resources and CMaps, graphics state, paths, colors, Type 1 charstrings, Type 3
+fonts, CID-keyed fonts (CMaps, CIDFontType 0, horizontal and vertical writing) and, for substitute fonts,
+OpenType CFF outlines (Type 2 charstrings). Painting operations go to a `Device`; `Epskit\Pdf\PdfDevice` writes them as one PDF page.
 
 ```php
 $vm = new Epskit\PostScript\Interpreter();      // NullDevice: counts painting operations
@@ -104,15 +182,21 @@ repository.
 `tools/check-samples.php` runs the extractor over a local folder of real files and can compare the
 results with a reference renderer. It is a development aid only.
 
+`tools/build-resources.php path/to/cmap-resources` regenerates `resources/` from Adobe's CMap resources.
+
 ## Clean-room statement
 
 epskit is written from public specifications only: Adobe's *PostScript Language Reference* (3rd ed.),
 *Encapsulated PostScript File Format Specification* 3.0, *Document Structuring Conventions*
-Specification 3.0, the TIFF 6.0 specification and the XMP specification. It contains no code derived
-from Ghostscript or other PostScript interpreters, and no Adobe fonts or procedure sets.
+Specification 3.0, Adobe technical notes 5014 (CID-keyed fonts), 5176 (CFF) and 5177 (Type 2
+charstrings), the OpenType, TIFF 6.0 and XMP specifications. It contains no code derived
+from Ghostscript or other PostScript interpreters, and no Adobe fonts or procedure sets. The PDFium
+builds and the CMap data in `resources/` are third-party components, distributed unchanged under their
+own licenses (see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)).
 
 PostScript, Photoshop and Illustrator are trademarks of Adobe. epskit is not affiliated with Adobe.
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+epskit's own code: Apache License 2.0, see [LICENSE](LICENSE). Bundled third-party components (PDFium,
+CMap resources) keep their licenses, all permissive: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

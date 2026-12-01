@@ -38,7 +38,8 @@ final class GraphicsState
     public array $dash = [];
     public float $dashOffset = 0.0;
     public float $flatness = 1.0;
-    public bool $strokeAdjust = false;
+    /** Device default true, as raster devices (and the reference renderer) use. */
+    public bool $strokeAdjust = true;
     public bool $overprint = false;
     public float $smoothness = 0.02;
     public ?PsDict $font = null;

@@ -38,14 +38,24 @@ final class PdfDevice implements Device
     private array $xobjects = [];
     /** @var array<string, string> resource name → color space object */
     private array $colorSpaces = [];
-    /** @var array<string, string> cache key → color space object or /Name */
+    // Caches are keyed by the PostScript objects themselves (WeakMap): an object id can be reused by a new
+    // object once the old one is freed, which would return the wrong PDF object.
+    /** @var array<string, string> color space family → PDF name, for spaces given by name */
     private array $csCache = [];
+    /** @var \WeakMap<\Epskit\PostScript\ArrBuf, array<string, string>> color space array → PDF color space, per offset:length */
+    private \WeakMap $csArrayCache;
+    /** @var \WeakMap<PsDict, int> shading dictionary → PDF shading object */
+    private \WeakMap $shadingCache;
+    /** @var array<string, string> ExtGState resource name → dictionary */
+    private array $extGStates = [];
+    /** @var array<string, int> content of a tint function → its object (identical functions are written once) */
+    private array $functionIds = [];
     /** @var array<string, int> resource name → shading object */
     private array $shadings = [];
     /** @var array<string, int> resource name → pattern object */
     private array $patterns = [];
-    /** @var array<int, string|null> PostScript pattern dict id → resource name (null while its cell is being drawn) */
-    private array $patternCache = [];
+    /** @var \WeakMap<PsDict, string|null> PostScript pattern dict → resource name (null while its cell is being drawn) */
+    private \WeakMap $patternCache;
     /** @var list<array{string, ?string}> saved content and clip state while a pattern cell is captured */
     private array $captures = [];
     /** The page's resource dictionary (written by finish()). */
@@ -57,10 +67,21 @@ final class PdfDevice implements Device
     /** @var array<string, int> */
     public array $counts = ['fill' => 0, 'stroke' => 0, 'image' => 0, 'shading' => 0, 'page' => 0];
 
-    public function __construct()
+    /** Resource object of the grey Separation space used for grey shadings and JPEG images (gray display curve). */
+    private ?string $grayCs = null;
+
+    /**
+     * @param float|null $grayGamma when set, DeviceGray values g are written as sRGB(g^gamma): the display
+     *        curve of Adobe applications and Ghostscript (gamma 1.8), for renderers that map grey linearly
+     *        (PDFium). Thumbnailer uses 1.8; null keeps the values unchanged (a faithful PDF).
+     */
+    public function __construct(private readonly ?float $grayGamma = null)
     {
         $this->w = new PdfWriter();
         $this->resourcesId = $this->w->reserve();
+        $this->csArrayCache = new \WeakMap();
+        $this->shadingCache = new \WeakMap();
+        $this->patternCache = new \WeakMap();
     }
 
     public function attach(Interpreter $vm): void
@@ -108,7 +129,10 @@ final class PdfDevice implements Device
             $user[] = $s;
         }
         $dash = '[' . implode(' ', array_map(static fn ($d) => PdfWriter::num($d), $gs->dash)) . '] ' . PdfWriter::num($gs->dashOffset) . " d\n";
-        $this->content .= "q\n" . self::matrix($gs->ctm) . " cm\n"
+        // stroke adjustment is part of the PDF graphics state only through an ExtGState
+        $sa = $gs->strokeAdjust ? 'SA1' : 'SA0';
+        $this->extGStates[$sa] = $gs->strokeAdjust ? '<< /SA true >>' : '<< /SA false >>';
+        $this->content .= "q\n" . self::matrix($gs->ctm) . " cm\n/$sa gs "
             . PdfWriter::num($gs->lineWidth) . ' w ' . $gs->lineCap . ' J ' . $gs->lineJoin . ' j ' . PdfWriter::num($gs->miterLimit) . " M\n"
             . $dash . $color . self::pathOps($user) . "S\nQ\n";
         $this->counts['stroke']++;
@@ -203,6 +227,9 @@ final class PdfDevice implements Device
         if ($this->shadings !== []) {
             $res .= ' /Shading <<' . $refs($this->shadings) . ' >>';
         }
+        if ($this->extGStates !== []) {
+            $res .= ' /ExtGState <<' . implode('', array_map(static fn ($n, $o) => " /$n $o", array_keys($this->extGStates), $this->extGStates)) . ' >>';
+        }
         $patterns = array_filter($this->patterns, static fn (int $id): bool => $id !== $without);
         if ($patterns !== []) {
             $res .= ' /Pattern <<' . $refs($patterns) . ' >>';
@@ -245,7 +272,8 @@ final class PdfDevice implements Device
             return $this->patternColor($gs, $stroke);
         }
         $simple = ['DeviceGray' => ['g', 'G'], 'DeviceRGB' => ['rg', 'RG'], 'DeviceCMYK' => ['k', 'K']][$gs->family] ?? null;
-        $values = implode(' ', array_map(static fn ($c) => PdfWriter::num((float) $c), $gs->color));
+        $components = $gs->family === 'DeviceGray' ? [$this->gray((float) ($gs->color[0] ?? 0))] : $gs->color;
+        $values = implode(' ', array_map(static fn ($c) => PdfWriter::num((float) $c), $components));
         if ($simple !== null) {
             return $values . ' ' . $simple[$stroke ? 1 : 0] . "\n";
         }
@@ -253,6 +281,9 @@ final class PdfDevice implements Device
         if ($cs[0] === '/') {
             // a device family stands in for this space: convert the color
             [$space, $v] = GraphicsOps::colorAsRgbOrCmyk($this->vm(), $gs);
+            if ($space === 'gray') {
+                $v = [$this->gray((float) ($v[0] ?? 0))];
+            }
             $v = array_map(static fn ($c) => PdfWriter::num(max(0.0, min(1.0, (float) $c))), $v);
 
             return implode(' ', $v) . ' ' . match ($space) {
@@ -287,9 +318,10 @@ final class PdfDevice implements Device
             return '/DeviceGray';
         }
         $family = GraphicsOps::familyOf($cs);
-        $key = $cs instanceof PsArray ? 'a' . spl_object_id($cs->buf) . ':' . $cs->off . ':' . $cs->len : 'n' . $family;
-        if (isset($this->csCache[$key])) {
-            return $this->csCache[$key];
+        $key = $cs instanceof PsArray ? $cs->off . ':' . $cs->len : $family;
+        $cached = $cs instanceof PsArray ? ($this->csArrayCache[$cs->buf][$key] ?? null) : ($this->csCache[$key] ?? null);
+        if ($cached !== null) {
+            return $cached;
         }
         try {
             $pdf = match ($family) {
@@ -308,7 +340,15 @@ final class PdfDevice implements Device
             $pdf = '/DeviceGray';
         }
 
-        return $this->csCache[$key] = $pdf;
+        if ($cs instanceof PsArray) {
+            $entries = $this->csArrayCache[$cs->buf] ?? [];
+            $entries[$key] = $pdf;
+            $this->csArrayCache[$cs->buf] = $entries;
+        } else {
+            $this->csCache[$key] = $pdf;
+        }
+
+        return $pdf;
     }
 
     /** The PDF Lab space for Photoshop-style CIEBasedABC Lab spaces (RangeABC [0 100 -128 128 -128 128]). */
@@ -337,11 +377,18 @@ final class PdfDevice implements Device
         $n = GraphicsOps::componentCount($base);
         if ($lookup instanceof PsString) {
             $table = str_pad(substr($lookup->value(), 0, ($hival + 1) * $n), ($hival + 1) * $n, "\0");
+            if ($basePdf === '/DeviceGray' && $this->grayGamma !== null) {
+                $table = implode('', array_map(fn (string $b): string => chr((int) round($this->gray(ord($b) / 255) * 255)), str_split($table)));
+            }
         } else {
             [$lo, $hi] = self::componentRange($basePdf, $n);
             $table = '';
             for ($i = 0; $i <= $hival; $i++) {
-                foreach ($this->callTint($lookup, [$i], $n) as $k => $v) {
+                $vals = $this->callTint($lookup, [$i], $n);
+                if ($basePdf === '/DeviceGray') {
+                    $vals = [$this->gray($vals[0] ?? 0.0)];
+                }
+                foreach ($vals as $k => $v) {
                     $table .= chr((int) round(max(0.0, min(1.0, ($v - $lo[$k]) / max(1e-9, $hi[$k] - $lo[$k]))) * 255));
                 }
             }
@@ -382,9 +429,10 @@ final class PdfDevice implements Device
     private function tintFunction(mixed $tint, array $names, mixed $alt, int $depth): array
     {
         $altPdf = $this->colorSpace($alt, $depth + 1);
+        $grayAlt = $altPdf === '/DeviceGray';
         try {
             return [$altPdf, $this->sampledFunction(count($names), $altPdf, GraphicsOps::componentCount($alt),
-                fn (array $in, int $nOut): array => $this->callTint($tint, $in, $nOut))];
+                fn (array $in, int $nOut): array => $grayAlt ? [$this->gray($this->callTint($tint, $in, $nOut)[0] ?? 0.0)] : $this->callTint($tint, $in, $nOut))];
         } catch (PsError $e) {
             $this->warnings['tint'] = 'a tint transform could not be evaluated; colorants mapped by name';
         }
@@ -400,7 +448,7 @@ final class PdfDevice implements Device
             })];
         }
 
-        return ['/DeviceGray', $this->sampledFunction(count($names), '/DeviceGray', 1, static fn (array $in): array => [1.0 - max($in)])];
+        return ['/DeviceGray', $this->sampledFunction(count($names), '/DeviceGray', 1, fn (array $in): array => [$this->gray(1.0 - max($in))])];
     }
 
     /**
@@ -411,6 +459,34 @@ final class PdfDevice implements Device
     private function sampledFunction(int $nIn, string $altPdf, int $nOut, \Closure $eval): int
     {
         [$lo, $hi] = self::componentRange($altPdf, $nOut);
+        $clamp = static fn (float $v, int $c): float => max($lo[$c], min($hi[$c], $v));
+        if ($nIn === 1) {
+            // Most tint transforms are linear (a spot color as a fraction of its process equivalent): five
+            // evaluations then give an exact Type 2 function instead of 256 samples.
+            $points = [];
+            foreach ([0.0, 0.25, 0.5, 0.75, 1.0] as $t) {
+                $points[] = array_map('floatval', $eval([$t], $nOut));
+            }
+            $linear = true;
+            foreach ([1 => 0.25, 2 => 0.5, 3 => 0.75] as $p => $t) {
+                for ($c = 0; $c < $nOut; $c++) {
+                    $expected = ($points[0][$c] ?? 0.0) + $t * (($points[4][$c] ?? 0.0) - ($points[0][$c] ?? 0.0));
+                    if (abs(($points[$p][$c] ?? 0.0) - $expected) > 1e-4) {
+                        $linear = false;
+                        break 2;
+                    }
+                }
+            }
+            if ($linear) {
+                $c0 = $c1 = [];
+                for ($c = 0; $c < $nOut; $c++) {
+                    $c0[] = PdfWriter::num($clamp($points[0][$c] ?? 0.0, $c));
+                    $c1[] = PdfWriter::num($clamp($points[4][$c] ?? 0.0, $c));
+                }
+
+                return $this->dedupe('<< /FunctionType 2 /Domain [0 1] /C0 [' . implode(' ', $c0) . '] /C1 [' . implode(' ', $c1) . '] /N 1 >>');
+            }
+        }
         $k = $nIn === 1 ? 256 : max(2, (int) floor(4096 ** (1 / $nIn)));
         $total = $k ** $nIn;
         $data = '';
@@ -431,8 +507,15 @@ final class PdfDevice implements Device
         }
         $dict = '/FunctionType 0 /Domain [' . rtrim(str_repeat('0 1 ', $nIn)) . '] /Range [' . implode(' ', $range) . '] /Size ['
             . rtrim(str_repeat($k . ' ', $nIn)) . '] /BitsPerSample 8';
+        $key = 'S' . md5($dict . "\0" . $data);
 
-        return $this->w->addStream($data, $dict);
+        return $this->functionIds[$key] ??= $this->w->addStream($data, $dict);
+    }
+
+    /** Writes a small object once: identical tint functions share one object. */
+    private function dedupe(string $object): int
+    {
+        return $this->functionIds['O' . $object] ??= $this->w->add($object);
     }
 
     /**
@@ -496,7 +579,26 @@ final class PdfDevice implements Device
         if ($img['mask']) {
             $dict .= ' /ImageMask true /BitsPerComponent 1';
         } else {
-            $dict .= ' /ColorSpace ' . $this->colorSpace($img['colorSpace']);
+            $csPdf = $this->colorSpace($img['colorSpace']);
+            $grayCurve = $csPdf === '/DeviceGray' && $this->grayGamma !== null;
+            if ($grayCurve && $img['jpeg'] !== null) {
+                $csPdf = $this->grayColorSpace();
+            } elseif ($grayCurve) {
+                // samples stay as they are; an Indexed table applies Decode and the display curve
+                if ($bpc === 16 || $bpc === 12) {
+                    $img['data'] = ImageSamples::to8((string) $img['data'], $w, $h, $bpc);
+                    $bpc = 8;
+                }
+                $n = 1 << $bpc;
+                [$d0, $d1] = $decode !== null && count($decode) >= 2 ? [(float) $decode[0], (float) $decode[1]] : [0.0, 1.0];
+                $table = '';
+                for ($s = 0; $s < $n; $s++) {
+                    $table .= chr((int) round($this->gray($d0 + $s * ($d1 - $d0) / ($n - 1)) * 255));
+                }
+                $csPdf = '[/Indexed /DeviceGray ' . ($n - 1) . ' <' . bin2hex($table) . '>]';
+                $decode = null;
+            }
+            $dict .= ' /ColorSpace ' . $csPdf;
         }
         if ($img['jpeg'] !== null) {
             $jpeg = JpegInfo::withoutAdobeInversion($img['jpeg']);
@@ -571,11 +673,10 @@ final class PdfDevice implements Device
     /** The resource name of a PDF pattern made from a PostScript pattern dictionary (from makepattern). */
     private function patternResource(PsDict $pattern): ?string
     {
-        $key = spl_object_id($pattern);
-        if (array_key_exists($key, $this->patternCache)) {
-            return $this->patternCache[$key]; // null while its own cell is being drawn (recursive use)
+        if ($this->patternCache->offsetExists($pattern)) {
+            return $this->patternCache[$pattern]; // null while its own cell is being drawn (recursive use)
         }
-        $this->patternCache[$key] = null;
+        $this->patternCache[$pattern] = null;
         $impl = $pattern->vals['Implementation'] ?? null;
         $matrix = $impl instanceof PsArray && $impl->len === 6 ? $this->vm()->matrixValues($impl) : [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         $type = $pattern->vals['PatternType'] ?? null;
@@ -600,7 +701,7 @@ final class PdfDevice implements Device
         $name = 'P' . $id;
         $this->patterns[$name] = $id;
 
-        return $this->patternCache[$key] = $name;
+        return $this->patternCache[$pattern] = $name;
     }
 
     /** A PDF tiling pattern whose cell is drawn by running the PaintProc in pattern space. */
@@ -654,10 +755,8 @@ final class PdfDevice implements Device
     /** A PDF shading object from a PostScript shading dictionary (ShadingType 1–7); null if it cannot be written. */
     private function shadingObject(PsDict $sh): ?int
     {
-        static $cache = [];
-        $key = spl_object_id($this) . ':' . spl_object_id($sh);
-        if (isset($cache[$key])) {
-            return $cache[$key];
+        if (isset($this->shadingCache[$sh])) {
+            return $this->shadingCache[$sh];
         }
         try {
             $type = $sh->vals['ShadingType'] ?? null;
@@ -665,7 +764,8 @@ final class PdfDevice implements Device
                 throw new PsError('rangecheck', 'ShadingType');
             }
             $csObj = $sh->vals['ColorSpace'] ?? throw new PsError('undefined', 'ColorSpace');
-            $dict = "/ShadingType $type /ColorSpace " . $this->colorSpace($csObj);
+            $csPdf = $this->colorSpace($csObj);
+            $dict = "/ShadingType $type /ColorSpace " . ($csPdf === '/DeviceGray' ? $this->grayColorSpace() : $csPdf);
             foreach (['Background', 'BBox', 'AntiAlias', 'Domain', 'Matrix', 'Coords', 'Extend', 'Decode', 'BitsPerCoordinate', 'BitsPerComponent', 'BitsPerFlag', 'VerticesPerRow'] as $k) {
                 if (isset($sh->vals[$k]) && ($k !== 'Matrix' || $type === 1)) {
                     $dict .= ' /' . $k . ' ' . self::value($sh->vals[$k]);
@@ -686,7 +786,32 @@ final class PdfDevice implements Device
             return null;
         }
 
-        return $cache[$key] = $id;
+        return $this->shadingCache[$sh] = $id;
+    }
+
+    /** A grey value as written: unchanged, or through the display curve sRGB(g^gamma). */
+    private function gray(float $g): float
+    {
+        if ($this->grayGamma === null) {
+            return $g;
+        }
+        $y = max(0.0, min(1.0, $g)) ** $this->grayGamma;
+
+        return $y <= 0.0031308 ? 12.92 * $y : 1.055 * ($y ** (1 / 2.4)) - 0.055;
+    }
+
+    /**
+     * Grey for shadings and JPEG images, whose values cannot be rewritten: DeviceGray itself, or with a
+     * display curve a Separation over DeviceGray whose tint transform applies the curve.
+     */
+    private function grayColorSpace(): string
+    {
+        if ($this->grayGamma === null) {
+            return '/DeviceGray';
+        }
+
+        return $this->grayCs ??= '[/Separation /EpskitGray /DeviceGray '
+            . $this->sampledFunction(1, '/DeviceGray', 1, fn (array $in): array => [$this->gray((float) $in[0])]) . ' 0 R]';
     }
 
     /** A PDF function (object reference) or array of functions from PostScript function dictionaries. */
