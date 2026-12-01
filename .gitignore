@@ -1,0 +1,21 @@
+/vendor/
+/composer.lock
+/local/
+
+# Real-world sample files are customer property: never commit them.
+# Tests build their own fixtures in memory.
+*.eps
+*.EPS
+*.epsf
+*.epsi
+*.ai
+*.AI
+*.ps
+*.psd
+*.PSD
+*.tif
+*.tiff
+*.jpg
+*.jpeg
+*.png
+*.pdf

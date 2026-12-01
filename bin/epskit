@@ -1,0 +1,114 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+use Epskit\EpsFile;
+use Epskit\EpskitException;
+use Epskit\Preview;
+use Epskit\PreviewExtractor;
+
+foreach ([__DIR__ . '/../../../autoload.php', __DIR__ . '/../vendor/autoload.php'] as $autoload) {
+    if (is_file($autoload)) {
+        require $autoload;
+        break;
+    }
+}
+if (!class_exists(EpsFile::class)) {
+    spl_autoload_register(static function (string $class): void {
+        if (str_starts_with($class, 'Epskit\\')) {
+            $file = __DIR__ . '/../src/' . str_replace('\\', '/', substr($class, 7)) . '.php';
+            if (is_file($file)) {
+                require $file;
+            }
+        }
+    });
+}
+
+const USAGE = <<<TXT
+    Usage:
+      epskit info <file.eps>                   Show DSC comments and the previews found (JSON)
+      epskit preview <file.eps> <out.png> [--min=N]
+                                               Write the best preview as PNG (long side >= N px); exit 2 if none
+      epskit extract <file.eps> <dir>          Write every preview (native format and PNG) into <dir>
+
+    TXT;
+
+function describe(Preview $p): array
+{
+    return ['source' => $p->source->value, 'width' => $p->width, 'height' => $p->height, 'format' => $p->format, 'colorModel' => $p->colorModel];
+}
+
+try {
+    $cmd = $argv[1] ?? '';
+    $file = $argv[2] ?? '';
+    if ($file === '' || !in_array($cmd, ['info', 'preview', 'extract'], true)) {
+        fwrite(STDERR, USAGE);
+        exit(1);
+    }
+    $eps = EpsFile::fromFile($file);
+    $set = (new PreviewExtractor())->extract($eps);
+
+    if ($cmd === 'info') {
+        $dsc = $eps->dsc();
+        $info = [
+            'dosHeader' => $eps->dosHeader() !== null,
+            'epsf' => $eps->isEpsf(),
+            'creator' => $dsc->creator(),
+            'boundingBox' => $eps->boundingBox(),
+            'languageLevel' => $dsc->languageLevel(),
+            'previews' => array_map('describe', $set->previews),
+            'warnings' => $set->warnings,
+        ];
+        echo json_encode($info, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE), "\n";
+        exit(0);
+    }
+
+    if ($cmd === 'preview') {
+        $out = $argv[3] ?? '';
+        if ($out === '') {
+            fwrite(STDERR, USAGE);
+            exit(1);
+        }
+        $min = 0;
+        foreach (array_slice($argv, 4) as $opt) {
+            if (preg_match('/^--min=(\d+)$/', $opt, $m) === 1) {
+                $min = (int) $m[1];
+            }
+        }
+        $best = $set->best($min);
+        if ($best === null) {
+            fwrite(STDERR, "No preview with a long side of at least $min px\n");
+            exit(2);
+        }
+        file_put_contents($out, $best->toPng());
+        echo json_encode(describe($best)), "\n";
+        exit(0);
+    }
+
+    // extract
+    $dir = rtrim($argv[3] ?? '', '/\\');
+    if ($dir === '' || (!is_dir($dir) && !mkdir($dir, 0777, true))) {
+        fwrite(STDERR, "Cannot use output directory\n");
+        exit(1);
+    }
+    $base = pathinfo($file, PATHINFO_FILENAME);
+    foreach ($set->previews as $i => $p) {
+        $name = sprintf('%s/%s.%d.%s', $dir, $base, $i, $p->source->value);
+        if ($p->format !== 'raw') {
+            file_put_contents($name . '.' . ($p->format === 'jpeg' ? 'jpg' : $p->format), $p->data());
+        }
+        if ($p->format !== 'wmf') {
+            try {
+                file_put_contents($name . '.png', $p->toPng());
+            } catch (EpskitException $e) {
+                fwrite(STDERR, "{$p->source->value}: {$e->getMessage()}\n");
+            }
+        }
+        echo json_encode(describe($p)), "\n";
+    }
+    exit(0);
+} catch (EpskitException $e) {
+    fwrite(STDERR, 'epskit: ' . $e->getMessage() . "\n");
+    exit(1);
+}

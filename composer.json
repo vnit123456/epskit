@@ -1,0 +1,28 @@
+{
+    "name": "epskit/epskit",
+    "description": "Pure-PHP toolkit for EPS files: extract embedded previews without Ghostscript (EPS to PDF conversion planned).",
+    "type": "library",
+    "license": "Apache-2.0",
+    "keywords": ["eps", "encapsulated", "preview", "thumbnail", "tiff", "xmp", "pdf"],
+    "require": {
+        "php": ">=8.1",
+        "ext-zlib": "*"
+    },
+    "suggest": {
+        "ext-gd": "Needed to convert JPEG previews (XMP thumbnails, Photoshop JPEG data) to PNG"
+    },
+    "autoload": {
+        "psr-4": {
+            "Epskit\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Epskit\\Tests\\": "tests/"
+        }
+    },
+    "bin": ["bin/epskit"],
+    "scripts": {
+        "test": "php tests/run.php"
+    }
+}

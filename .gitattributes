@@ -1,0 +1,7 @@
+* text=auto eol=lf
+/bin/epskit text eol=lf
+
+/tests export-ignore
+/tools export-ignore
+/.gitattributes export-ignore
+/.gitignore export-ignore
