@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Epskit\Render;
 
 use Epskit\EpskitException;
+use Epskit\PostScript\Limits;
 
 /** Image size helpers shared by the renderers. */
 final class ImageSize
@@ -33,32 +34,112 @@ final class ImageSize
         return [$maxWidth !== null && $maxWidth > 0 ? min($fw, $maxWidth) : $fw, $maxHeight !== null && $maxHeight > 0 ? min($fh, $maxHeight) : $fh];
     }
 
-    /** Scales a PNG / JPEG down to fit (GD, resampled); returns it unchanged when it already fits. */
-    public static function shrink(string $image, string $format, int $quality, ?int $maxWidth, ?int $maxHeight): string
+    /**
+     * Throws when $bytes more would exceed memory_limit: PHP would otherwise stop the script with a fatal
+     * error that cannot be caught.
+     */
+    public static function ensureMemory(int $bytes, int $w, int $h): void
     {
-        if ($maxWidth === null && $maxHeight === null) {
-            return $image;
+        Limits::ensureMemory($bytes, sprintf('an image of %d × %d pixels (use a lower dpi or maxWidth / maxHeight)', $w, $h));
+    }
+
+    /**
+     * Writes the resolution an image file declares (JPEG: JFIF density; PNG: pHYs chunk), which programs that
+     * place images by physical size use (word processors, layout applications). The pixels do not change.
+     */
+    public static function tagResolution(string $image, int $dpi): string
+    {
+        $dpi = max(1, min(65535, $dpi));
+        if (str_starts_with($image, "\xFF\xD8")) {
+            $p = strpos(substr($image, 0, 64), "JFIF\0");
+            if ($p !== false && $p >= 6 && substr($image, $p - 4, 2) === "\xFF\xE0") {
+                return substr($image, 0, $p + 7) . "\x01" . pack('nn', $dpi, $dpi) . substr($image, $p + 12);
+            }
+            $app0 = "\xFF\xE0" . pack('n', 16) . "JFIF\0\x01\x01\x01" . pack('nn', $dpi, $dpi) . "\0\0";
+
+            return "\xFF\xD8" . $app0 . substr($image, 2);
         }
+        if (str_starts_with($image, "\x89PNG\r\n\x1a\n")) {
+            $ppm = (int) round($dpi / 0.0254);
+            $data = pack('NN', $ppm, $ppm) . "\x01";
+            $chunk = pack('N', 9) . 'pHYs' . $data . pack('N', crc32('pHYs' . $data));
+            // replace an existing pHYs chunk, else insert one after IHDR (which is 8 + 25 bytes from the start)
+            $pos = 8;
+            while ($pos + 8 <= strlen($image)) {
+                $len = unpack('N', $image, $pos)[1];
+                $type = substr($image, $pos + 4, 4);
+                if ($type === 'pHYs') {
+                    return substr($image, 0, $pos) . $chunk . substr($image, $pos + 12 + $len);
+                }
+                if ($type === 'IDAT' || $type === 'IEND') {
+                    break;
+                }
+                $pos += 12 + $len;
+            }
+
+            return substr($image, 0, 33) . $chunk . substr($image, 33);
+        }
+
+        return $image;
+    }
+
+    /** Images larger than this (width × height) are not sharpened: their lines are several pixels wide anyway. */
+    public const SHARPEN_MAX_PIXELS = 16_000_000;
+
+    /**
+     * Sharpens a rendered image slightly, as image programs do when they make an image smaller ("bicubic
+     * sharper"): anti-aliasing spreads a line about one pixel wide over two lighter pixels, which makes thin
+     * lines look faint in small thumbnails; this brings back their contrast and the detail of photos.
+     * $amount 0 does nothing; 0.2 is light, 0.35 starts to show halos. Skipped for very large images and when
+     * the memory for GD's working copy is not there.
+     */
+    public static function sharpen(\GdImage $im, float $amount): void
+    {
+        $k = max(0.0, min(1.0, $amount));
+        $pixels = imagesx($im) * imagesy($im);
+        if ($k <= 0.0 || $pixels > self::SHARPEN_MAX_PIXELS) {
+            return;
+        }
+        $left = Limits::memoryLeft();
+        if ($left !== null && 5 * $pixels > $left) {
+            return;
+        }
+        imageconvolution($im, [[0.0, -$k, 0.0], [-$k, 1.0 + 4.0 * $k, -$k], [0.0, -$k, 0.0]], 1.0, 0.0);
+    }
+
+    /**
+     * Scales a PNG / JPEG down to fit (GD, resampled) and sharpens it ($sharpen > 0); returns it unchanged
+     * when it already fits and is not to be sharpened.
+     */
+    public static function shrink(string $image, string $format, int $quality, ?int $maxWidth, ?int $maxHeight, float $sharpen = 0.0): string
+    {
         $size = @getimagesizefromstring($image);
         if ($size === false) {
             throw new EpskitException('unreadable image');
         }
         [$w, $h] = ImageSize::fit($size[0], $size[1], $maxWidth, $maxHeight);
-        if ($w === $size[0] && $h === $size[1]) {
+        $sharpen = $w * $h <= self::SHARPEN_MAX_PIXELS ? $sharpen : 0.0;
+        $sameFormat = ($size[2] === IMAGETYPE_JPEG) === ($format === PdfRenderer::JPEG);
+        if ($w === $size[0] && $h === $size[1] && $sharpen <= 0.0 && $sameFormat) {
             return $image;
         }
         if (!extension_loaded('gd')) {
             throw new EpskitException('ext-gd is needed to fit the image in the requested size');
         }
+        self::ensureMemory(4 * ($size[0] * $size[1] + 2 * $w * $h) + 2 * strlen($image), $size[0], $size[1]);
         $src = @imagecreatefromstring($image);
         if ($src === false) {
             throw new EpskitException('GD cannot read the image');
         }
-        $dst = imagecreatetruecolor($w, $h);
-        imagefill($dst, 0, 0, 0xFFFFFF);
-        imagecopyresampled($dst, $src, 0, 0, 0, 0, $w, $h, $size[0], $size[1]);
+        if ($w !== $size[0] || $h !== $size[1]) {
+            $dst = imagecreatetruecolor($w, $h);
+            imagefill($dst, 0, 0, 0xFFFFFF);
+            imagecopyresampled($dst, $src, 0, 0, 0, 0, $w, $h, $size[0], $size[1]);
+            $src = $dst;
+        }
+        self::sharpen($src, $sharpen);
         ob_start();
-        $format === PdfRenderer::JPEG ? imagejpeg($dst, null, max(1, min(100, $quality))) : imagepng($dst, null, 6);
+        $format === PdfRenderer::JPEG ? imagejpeg($src, null, max(1, min(100, $quality))) : imagepng($src, null, 6);
 
         return (string) ob_get_clean();
     }

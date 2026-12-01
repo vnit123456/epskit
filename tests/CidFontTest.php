@@ -115,6 +115,15 @@ final class CidFontTest extends TestCase
             // A: advance 600 units; B (CID 260, half-width): 500 units
             $this->assertSame('6.0 0.0 5.0 0.0', implode(' ', array_map([Format::class, 'syntax'], $vm->o)));
 
+            // Illustrator (?set) looks a font up first and takes it as installed only when its FontName is the
+            // name asked for; otherwise it defines the copy embedded in the file, which replaces the substitute
+            $vm = new Interpreter(new NullDevice(), fontResources: $res);
+            $vm->run('/Missing-Font-TestSub-H findfont /FontName get /Missing-Font-TestSub-H eq '
+                . '/Missing-Font-TestSub-H 4 dict dup /CIDFontType 0 put dup /CIDFontName /Missing-Font-TestSub-H put /CIDFont defineresource pop');
+            $this->assertNull($vm->failure);
+            $this->assertSame('false', implode(' ', array_map([Format::class, 'syntax'], $vm->o)), 'a substitute does not carry the name');
+            $this->assertSame([], $vm->warnings, 'the embedded font is used: no substitution warning');
+
             $vm = new Interpreter(new NullDevice());
             $vm->run('/Missing-Font-TestSub-H findfont pop');
             $this->assertSame(['font substituted: Missing-Font-TestSub-H'], array_values($vm->warnings), 'without resources: placeholder');

@@ -19,8 +19,16 @@ interface PdfRenderer
      * @param int|null $maxWidth when the image would be wider, it is made smaller to fit (aspect ratio kept);
      *        it is never made larger than $dpi gives
      * @param int|null $maxHeight the same for the height
+     * @param float $sharpen light sharpening of the result (see ImageSize::sharpen()), 0: none
      * @return string the image file's bytes (white background)
      */
     public function render(string $pdf, float $dpi = 160.0, string $format = self::PNG, int $page = 1, int $quality = 90,
-        ?int $maxWidth = null, ?int $maxHeight = null): string;
+        ?int $maxWidth = null, ?int $maxHeight = null, float $sharpen = 0.0): string;
+
+    /**
+     * The same for a PDF file, read by the renderer itself (only what the page needs, so large multi-page
+     * documents do not have to be loaded into PHP).
+     */
+    public function renderFile(string $path, float $dpi = 160.0, string $format = self::PNG, int $page = 1, int $quality = 90,
+        ?int $maxWidth = null, ?int $maxHeight = null, float $sharpen = 0.0): string;
 }

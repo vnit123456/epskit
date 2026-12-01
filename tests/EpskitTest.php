@@ -21,11 +21,17 @@ final class EpskitTest extends TestCase
             public array $calls = [];
 
             public function render(string $pdf, float $dpi = 160.0, string $format = self::PNG, int $page = 1, int $quality = 90,
-                ?int $maxWidth = null, ?int $maxHeight = null): string
+                ?int $maxWidth = null, ?int $maxHeight = null, float $sharpen = 0.0): string
             {
                 $this->calls[] = [substr($pdf, 0, 5), $dpi, $format, $maxWidth, $maxHeight];
 
                 return base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC');
+            }
+
+            public function renderFile(string $path, float $dpi = 160.0, string $format = self::PNG, int $page = 1, int $quality = 90,
+                ?int $maxWidth = null, ?int $maxHeight = null, float $sharpen = 0.0): string
+            {
+                return $this->render('%PDF-file:' . $path, $dpi, $format, $page, $quality, $maxWidth, $maxHeight);
             }
         };
         $dir = sys_get_temp_dir() . '/epskit-' . bin2hex(random_bytes(4));

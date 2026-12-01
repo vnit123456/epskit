@@ -297,10 +297,15 @@ final class PaintOps
             'decode' => $decode, 'mask' => $mask, 'data' => null, 'jpeg' => null, 'colorSpace' => $colorSpace,
         ];
         if (count($sources) === 1 && $sources[0] instanceof PsFile && $sources[0]->name === 'DCTDecode') {
+            // the JPEG data is passed on as it is (the renderer decodes it): only its own size counts
             $sources[0]->ensure();
             $image['jpeg'] = $sources[0]->jpeg;
 
             return $image;
+        }
+        // the samples (and their copy for the device) must fit in the memory left
+        if (2 * intdiv($w * $ncomp * $bpc + 7, 8) * $h > \Epskit\PostScript\Filters::outputBudget($vm)) {
+            throw new PsError('limitcheck', sprintf('image of %d × %d samples larger than the memory left', $w, $h));
         }
         if ($multi && count($sources) > 1) {
             $planes = self::readData($vm, $sources, intdiv($w * $bpc + 7, 8) * $h);

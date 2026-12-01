@@ -32,22 +32,41 @@ final class EpsToPdf
      *        Adobe applications and Ghostscript show), for renderers that map grey linearly; null: unchanged
      */
     public function __construct(
-        private readonly Limits $limits = new Limits(),
+        private readonly ?Limits $limits = null,
         private readonly ?FontResources $fontResources = null,
         private readonly ?float $grayGamma = null,
     ) {
     }
 
+    /**
+     * Converts the file. Never stops the application: problems in the PostScript program end in a result
+     * with complete = false, anything else in an EpskitException (see Guard).
+     */
     public function convert(EpsFile $eps): PdfResult
     {
+        $notices = [];
+        $result = Guard::run(fn (): PdfResult => $this->convertUnguarded($eps), $notices);
+        if ($notices === []) {
+            return $result;
+        }
+
+        return new PdfResult($result->pdf, $result->complete, $result->failure,
+            array_merge($result->warnings, array_map(static fn (string $n): string => 'php: ' . $n, $notices)), $result->counts, $result->milliseconds);
+    }
+
+    private function convertUnguarded(EpsFile $eps): PdfResult
+    {
         $ps = $eps->postScript();
+        // the program, its PDF and the data it decodes: about four times its size, checked before starting
+        Limits::ensureMemory(4 * strlen($ps) + (24 << 20), sprintf('converting %d MB of PostScript', intdiv(strlen($ps), 1 << 20) + 1));
         // Illustrator stores private data after the last %%EOF: it is not part of the program.
         if (preg_match_all('/(?:^|[\r\n])%%EOF/', $ps, $m, PREG_OFFSET_CAPTURE) > 0) {
             $last = end($m[0]);
             $ps = substr($ps, 0, $last[1] + strlen($last[0]));
         }
-        $device = new PdfDevice($this->grayGamma);
-        $vm = new Interpreter($device, $this->limits, $this->fontResources ?? FontResources::default());
+        $device = new PdfDevice($this->grayGamma, $eps->iccProfile());
+        // limits computed now, from the time and memory php.ini leaves at this point
+        $vm = new Interpreter($device, $this->limits ?? new Limits(), $this->fontResources ?? FontResources::default());
         $device->attach($vm);
         $t0 = microtime(true);
         $ok = $vm->run($ps);

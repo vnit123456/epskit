@@ -65,6 +65,8 @@ final class Interpreter
     /** @var list<string> */
     public array $errorLog = [];
 
+    private const MAX_CALL_DEPTH = 48;
+    private int $callDepth = 0;
     /** @var list<mixed> operands popped by the running operator (restored if it fails) */
     private array $popped = [];
     private float $deadline;
@@ -482,6 +484,21 @@ final class Interpreter
      * A stop inside it that is not caught there propagates to the caller's stopped context.
      */
     public function callProc(mixed $proc): void
+    {
+        // Each call runs a nested execution loop in PHP: a glyph procedure showing text in its own font,
+        // or a tint transform calling itself, must end with a PostScript error, not exhaust PHP's stack.
+        if ($this->callDepth >= self::MAX_CALL_DEPTH) {
+            throw new PsError('limitcheck', 'procedures run by operators nested too deeply');
+        }
+        $this->callDepth++;
+        try {
+            $this->callProcInner($proc);
+        } finally {
+            $this->callDepth--;
+        }
+    }
+
+    private function callProcInner(mixed $proc): void
     {
         $saved = $this->popped;
         $this->e[] = new BarrierFrame();

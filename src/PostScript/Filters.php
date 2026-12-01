@@ -54,8 +54,9 @@ final class Filters
                     return [$out, $end];
                 });
             case 'RunLengthDecode':
-                return self::lazy($vm, $source, $name, static function (string $data, int $pos): array {
+                return self::lazy($vm, $source, $name, static function (string $data, int $pos) use ($vm): array {
                     $len = strlen($data);
+                    $cap = self::outputBudget($vm);
                     $out = '';
                     while ($pos < $len) {
                         $n = ord($data[$pos++]);
@@ -69,6 +70,9 @@ final class Filters
                             $out .= str_repeat($data[$pos] ?? "\0", 257 - $n);
                             $pos++;
                         }
+                        if (strlen($out) > $cap) {
+                            throw new PsError('limitcheck', 'RunLengthDecode output larger than the memory left');
+                        }
                     }
 
                     return [$out, min($pos, $len)];
@@ -76,9 +80,9 @@ final class Filters
             case 'LZWDecode':
                 $early = $p('EarlyChange', 1) !== 0;
 
-                return self::lazy($vm, $source, $name, static function (string $data, int $pos) use ($early, $params): array {
+                return self::lazy($vm, $source, $name, static function (string $data, int $pos) use ($vm, $early, $params): array {
                     try {
-                        $out = Lzw::decode($data, $early, 256 * 1024 * 1024, $pos, $end);
+                        $out = Lzw::decode($data, $early, min(256 * 1024 * 1024, self::outputBudget($vm)), $pos, $end);
                     } catch (EpskitException $e) {
                         throw new PsError('ioerror', $e->getMessage());
                     }
@@ -86,18 +90,22 @@ final class Filters
                     return [self::unpredict($out, $params), $end];
                 });
             case 'FlateDecode':
-                return self::lazy($vm, $source, $name, static function (string $data, int $pos) use ($params): array {
+                return self::lazy($vm, $source, $name, static function (string $data, int $pos) use ($vm, $params): array {
                     $ctx = inflate_init(ZLIB_ENCODING_DEFLATE);
                     $out = '';
                     $len = strlen($data);
                     $p = $pos;
+                    $cap = self::outputBudget($vm);
                     while ($p < $len) {
-                        $chunk = substr($data, $p, 65536);
+                        $chunk = substr($data, $p, 8192); // at most ~8 MB of output per step
                         $part = @inflate_add($ctx, $chunk, ZLIB_SYNC_FLUSH);
                         if ($part === false) {
                             throw new PsError('ioerror', 'bad Flate data');
                         }
                         $out .= $part;
+                        if (strlen($out) > $cap) {
+                            throw new PsError('limitcheck', 'FlateDecode output larger than the memory left');
+                        }
                         $p += strlen($chunk);
                         if (inflate_get_status($ctx) === ZLIB_STREAM_END) {
                             break;
@@ -163,6 +171,22 @@ final class Filters
      *
      * @param \Closure(string, int): array{string, int} $decode data, start → decoded bytes, end position
      */
+    /**
+     * Bytes a decoder may still produce: half of what is left of the interpreter's memory budget and of
+     * memory_limit. A few kilobytes of Flate or RunLength data can expand to gigabytes (a decompression
+     * bomb); past this the filter fails with limitcheck instead of exhausting PHP's memory.
+     */
+    public static function outputBudget(Interpreter $vm): int
+    {
+        $left = $vm->limits->memoryBytes - memory_get_usage();
+        $php = Limits::memoryLeft();
+        if ($php !== null) {
+            $left = min($left, (int) ($php * 0.8));
+        }
+
+        return max(1 << 20, intdiv($left, 2));
+    }
+
     private static function lazy(Interpreter $vm, mixed $source, string $name, \Closure $decode): PsFile
     {
         return new PsFile($name, static function () use ($vm, $source, $decode): string {

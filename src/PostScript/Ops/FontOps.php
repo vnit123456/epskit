@@ -39,6 +39,7 @@ final class FontOps
         $vm->op('definefont', static function () use ($vm): void {
             $font = $vm->popDict();
             $key = $vm->pop();
+            self::definedByProgram($vm, $key);
             $vm->push(self::defineFont($vm, $key, $font));
         });
         $vm->op('undefinefont', static function () use ($vm): void {
@@ -97,6 +98,7 @@ final class FontOps
                     $desc[] = $r;
                 }
             }
+            self::definedByProgram($vm, $key);
             $vm->push(self::compose($vm, $key, $cmap, $desc));
         });
 
@@ -229,6 +231,15 @@ final class FontOps
         return $out;
     }
 
+    /**
+     * The program defines a font under a name findfont substituted earlier (Illustrator looks a font up
+     * first and defines the copy it embeds when it is not installed): the substitute is no longer used.
+     */
+    public static function definedByProgram(Interpreter $vm, mixed $key): void
+    {
+        unset($vm->warnings['font:' . Interpreter::key($key)]);
+    }
+
     public static function defineFont(Interpreter $vm, mixed $key, PsDict $font): PsDict
     {
         $type = $font->vals['FontType'] ?? null;
@@ -325,6 +336,15 @@ final class FontOps
                 }
                 $vm->warnings['font:' . $name] = $vm->warnings['font:' . $cidName];
                 unset($vm->warnings['font:' . $cidName]);
+                // A stand-in must not carry the name asked for: Illustrator's font set-up (?set) calls findfont
+                // first and, when FontName matches, takes the font as installed and skips the copy embedded in
+                // the file. With another name it defines the embedded font, which is then used.
+                $font = self::compose($vm, $key, $cmap, [$cidFont]);
+                $alias = PsName::lit($name . '.substitute');
+                $font->vals['FontName'] = $alias;
+                self::defineFont($vm, $alias, $font);
+
+                return $font;
             }
 
             return self::compose($vm, $key, $cmap, [$cidFont]);

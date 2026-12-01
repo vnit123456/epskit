@@ -29,6 +29,48 @@ The image is made smaller to fit in 200 × 200 px (aspect ratio kept, never enla
 $epskit->convertThumbnail('artwork.ai', 'artwork_s.jpg', maxWidth: 200, maxHeight: 200);
 ```
 
+### Resolution (dpi)
+
+160 dpi is the default. Any other resolution can be given, e.g. 72 dpi (one pixel per point):
+
+```php
+$epskit->convertThumbnail('artwork.eps', 'artwork.png', dpi: 72);
+```
+
+The resolution written into the image file is `dpi` by default; `resolutionTag` writes another value
+without changing the pixels (e.g. 72, as the CMS did for its small thumbnails):
+
+```php
+$epskit->convertThumbnail('artwork.eps', 'artwork_s.jpg', dpi: 160, resolutionTag: 72);
+```
+
+| dpi | A 100 × 50 pt artwork becomes |
+|---|---|
+| 72 | 100 × 50 px |
+| 160 (default) | 222 × 111 px |
+| 300 | 417 × 208 px |
+
+### Sharpening
+
+Thumbnails are sharpened slightly after rendering, as image programs do when they make images smaller:
+smoothing spreads a line about one pixel wide over two lighter pixels, so thin lines would look faint in
+small thumbnails, and photos would lose some detail. `sharpen: 0` turns it off (0.2 is the default; 0.35
+starts to show halos). Images over 16 million pixels are not sharpened.
+
+```php
+$epskit->convertThumbnail('artwork.eps', 'artwork.png', sharpen: 0);
+```
+
+### Multi-page PDF files
+
+The first page is rendered; another one is chosen with `page`. PDF files (and Illustrator 9+ files) are
+read by PDFium block by block, only what that page needs, so large multi-page documents are fast and use
+little memory in PHP.
+
+```php
+$epskit->convertThumbnail('catalog.pdf', 'catalog_p3.jpg', page: 3);
+```
+
 ### Thumbnail in memory
 
 Without an output file, the image stays in memory.
@@ -52,8 +94,10 @@ foreach ($result->warnings as $warning) {
 
 ### Errors
 
-Only `.eps`, `.ai` and `.pdf` files are accepted; any other file, or a file whose contents do not match
-its extension, raises an `Epskit\EpskitException`:
+Every failure is an `Epskit\EpskitException` (a `RuntimeException`, so `catch (Exception $e)` also catches
+it), including unexpected internal errors: epskit never stops the application. That covers files of the
+wrong type (only `.eps`, `.ai` and `.pdf`, with contents matching the extension), damaged files, a page
+that does not exist, and files too large for the memory or time that php.ini leaves.
 
 ```php
 try {
@@ -62,6 +106,10 @@ try {
     echo 'Cannot make a thumbnail: ' . $e->getMessage();
 }
 ```
+
+PHP warnings raised inside epskit are kept away from the application's error handler. An EPS whose
+PostScript stops on an error still gives an image of what was drawn; `$thumb->conversion->complete` is
+then false and `$thumb->conversion->failure` says why.
 
 ### Options of `convertThumbnail()`
 
@@ -72,11 +120,14 @@ try {
 | `format` | from the output file name, else PNG | `png` or `jpeg` |
 | `quality` | 90 | JPEG quality |
 | `page` | 1 | Page of a PDF |
+| `resolutionTag` | `dpi` | Resolution written into the file (JPEG JFIF / PNG pHYs), only metadata that layout programs use for the printed size; the pixels do not change. The CMS wrote 72 into its small thumbnails |
+| `sharpen` | 0.2 | Light sharpening after rendering, so thin lines stay clear in small images; 0: off |
 
 ### Command line
 
 ```
 vendor/bin/epskit thumbnail artwork.ai artwork.png --dpi=160 --max-width=400 --max-height=400
+vendor/bin/epskit thumbnail artwork.eps artwork_s.jpg --dpi=160 --resolution-tag=72
 ```
 
 ## Status
@@ -141,6 +192,16 @@ Files are passed in memory, so file names in any language work.
 
 The lower-level classes behind `Epskit` are `Epskit\Thumbnailer`, `Epskit\EpsToPdf` and
 `Epskit\Render\Pdfium`.
+
+### Colors
+
+- EPS files from Photoshop (and some others) store the ICC profile their colors are meant in
+  (`%%BeginICCProfile`), e.g. Japan Color 2001 Coated for CMYK or Dot Gain 20% for grey. `EpsToPdf` writes
+  it into the PDF as the color space of those colors and images, so they look as in Photoshop (a CMYK photo
+  is not shifted towards pink, a greyscale image has Photoshop's tone curve).
+- PDF and Illustrator files carry their profiles themselves; PDFium uses them.
+- Device colors without a profile are converted by PDFium; grey is drawn with the gamma 1.8 display curve
+  that Adobe applications and Ghostscript use.
 
 ## Previews stored in EPS files
 
@@ -217,13 +278,27 @@ $ok = $vm->run($eps->postScript());               // false: $vm->failure says wh
 
 ## Safety
 
-EPS files are untrusted input. Preview extraction never executes PostScript, checks every offset and
-length, and limits image sizes (`PreviewExtractor` takes a pixel limit, 50 million by default).
+Uploaded files are untrusted input; epskit is written so that a hostile or broken file cannot take the
+application down or reach the server:
 
-The interpreter has no way to reach the host file system (`file`, `run`, `deletefile`, `renamefile` fail
-with `invalidfileaccess`; only `%stdout`/`%stderr` exist, captured in memory) and enforces limits on
-operations, time, memory, stack depths, string and array sizes (`Epskit\PostScript\Limits`). An internal
-defect is reported as a failure instead of escaping to the host.
+- **No file system or shell access from the file.** The PostScript interpreter has no file operators
+  (`file`, `run`, `deletefile`, `renamefile` fail with `invalidfileaccess`; only `%stdout`/`%stderr`
+  exist, captured in memory). Bundled CMaps are only looked up by checked names in their own folder. The
+  pdfium-cli program is started without a shell, with arguments that cannot be read as options.
+- **Limits that stop before PHP does.** Operations, time, memory, stack depths, string and array sizes
+  are limited (`Epskit\PostScript\Limits`); time and memory default to what `max_execution_time` and
+  `memory_limit` leave, because PHP's own fatal errors cannot be caught. Sizes are checked before large
+  allocations (images, files read into memory).
+- **Decompression bombs.** Flate, LZW and RunLength data, and image samples, may only expand within the
+  memory left; past that the program fails with `limitcheck`.
+- **Unbounded recursion.** Nested procedures run by operators, nested arrays and functions are limited.
+- **PDFium.** Pages are rendered with a time limit. A crash inside PDFium (a native library) would end
+  the PHP process when it runs through FFI; for files from untrusted sources use
+  `new Epskit\Epskit(isolate: true)`, which runs PDFium in a separate process.
+- **Preview extraction** never executes PostScript, checks every offset and length, and limits image
+  sizes (50 million pixels by default).
+- Temporary files (only with the pdfium-cli program) are created with unique names in the system
+  temporary folder and removed afterwards.
 
 ## Development
 

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Epskit;
 
+use Epskit\Render\ImageSize;
 use Epskit\Render\Pdfium;
 use Epskit\Render\PdfRenderer;
 
@@ -35,42 +36,86 @@ final class Thumbnailer
      * @param string $format PdfRenderer::PNG or PdfRenderer::JPEG
      * @param int|null $maxWidth if the image would be wider, its resolution is lowered to fit (never raised)
      * @param int|null $maxHeight the same for the height (e.g. 400 × 400 for a small thumbnail)
+     * @param int|null $resolutionTag the resolution written into the image file (JFIF / pHYs), which layout
+     *        programs use for the printed size; the pixels do not change. Default: $dpi
+     * @param float $sharpen light sharpening after rendering, so thin lines stay clear in small images
+     *        (see ImageSize::sharpen()); 0 turns it off
      */
     public function fromFile(string $path, float $dpi = 160.0, string $format = PdfRenderer::PNG, int $quality = 90, int $page = 1,
-        ?int $maxWidth = null, ?int $maxHeight = null): Thumbnail
+        ?int $maxWidth = null, ?int $maxHeight = null, ?int $resolutionTag = null, float $sharpen = 0.2): Thumbnail
     {
-        $data = @file_get_contents($path);
-        if ($data === false) {
-            throw new EpskitException('cannot read ' . $path);
-        }
+        return Guard::run(function () use ($path, $dpi, $format, $quality, $page, $maxWidth, $maxHeight, $resolutionTag, $sharpen): Thumbnail {
+            $head = @file_get_contents($path, false, null, 0, 1024);
+            if ($head === false) {
+                throw new EpskitException('cannot read ' . $path);
+            }
+            if (self::isPdf($head)) {
+                // PDF (and Illustrator 9+): PDFium reads the file itself, only what the page needs
+                $t0 = microtime(true);
+                $format = self::format($format);
+                $image = ($this->renderer ??= Pdfium::renderer())->renderFile($path, $dpi, $format, $page, $quality, $maxWidth, $maxHeight, $sharpen);
+                $image = ImageSize::tagResolution($image, $resolutionTag ?? (int) round($dpi));
+                $size = @getimagesizefromstring($image);
 
-        return $this->fromString($data, $dpi, $format, $quality, $page, $maxWidth, $maxHeight);
+                return new Thumbnail($image, $format, (int) ($size[0] ?? 0), (int) ($size[1] ?? 0), Thumbnail::SOURCE_PDF, null,
+                    (int) round((microtime(true) - $t0) * 1000));
+            }
+            \Epskit\PostScript\Limits::ensureMemory((int) filesize($path) + (1 << 20), 'reading ' . basename($path));
+            $data = @file_get_contents($path);
+            if ($data === false) {
+                throw new EpskitException('cannot read ' . $path);
+            }
+
+            return $this->make($data, $dpi, $format, $quality, $page, $maxWidth, $maxHeight, $resolutionTag, $sharpen);
+        });
     }
 
     /** @param string $format PdfRenderer::PNG or PdfRenderer::JPEG; see fromFile() */
     public function fromString(string $data, float $dpi = 160.0, string $format = PdfRenderer::PNG, int $quality = 90, int $page = 1,
-        ?int $maxWidth = null, ?int $maxHeight = null): Thumbnail
+        ?int $maxWidth = null, ?int $maxHeight = null, ?int $resolutionTag = null, float $sharpen = 0.2): Thumbnail
+    {
+        return Guard::run(fn (): Thumbnail => $this->make($data, $dpi, $format, $quality, $page, $maxWidth, $maxHeight, $resolutionTag, $sharpen));
+    }
+
+    private function make(string $data, float $dpi, string $format, int $quality, int $page, ?int $maxWidth, ?int $maxHeight, ?int $resolutionTag,
+        float $sharpen): Thumbnail
     {
         $t0 = microtime(true);
-        $format = strtolower($format) === 'jpg' ? PdfRenderer::JPEG : strtolower($format);
-        if ($format !== PdfRenderer::PNG && $format !== PdfRenderer::JPEG) {
-            throw new EpskitException('unknown image format: ' . $format);
-        }
+        $format = self::format($format);
         $conversion = null;
         if (self::isPdf($data)) {
             $pdf = $data;
             $source = Thumbnail::SOURCE_PDF;
         } else {
             $conversion = ($this->converter ?? new EpsToPdf(grayGamma: 1.8))->convert(EpsFile::fromString($data));
+            $painted = $conversion->counts['fill'] + $conversion->counts['stroke'] + $conversion->counts['image'] + $conversion->counts['shading'];
+            if (!$conversion->complete && $painted === 0) {
+                // a blank image would look like a valid thumbnail
+                $f = $conversion->failure;
+                throw new EpskitException(sprintf('nothing could be drawn: PostScript error %s in %s%s', $f['error'] ?? '?', $f['command'] ?? '?',
+                    str_starts_with((string) ($f['command'] ?? ''), 'Adobe_')
+                        ? ' (an Illustrator file without its PostScript procedures, e.g. the native format of Illustrator 3–8: save it as EPS)' : ''));
+            }
             $pdf = $conversion->pdf;
             $source = Thumbnail::SOURCE_POSTSCRIPT;
             $page = 1;
         }
-        $image = ($this->renderer ??= Pdfium::renderer())->render($pdf, $dpi, $format, $page, $quality, $maxWidth, $maxHeight);
+        $image = ($this->renderer ??= Pdfium::renderer())->render($pdf, $dpi, $format, $page, $quality, $maxWidth, $maxHeight, $sharpen);
+        $image = ImageSize::tagResolution($image, $resolutionTag ?? (int) round($dpi));
         $size = @getimagesizefromstring($image);
 
         return new Thumbnail($image, $format, (int) ($size[0] ?? 0), (int) ($size[1] ?? 0), $source, $conversion,
             (int) round((microtime(true) - $t0) * 1000));
+    }
+
+    private static function format(string $format): string
+    {
+        $format = strtolower($format) === 'jpg' ? PdfRenderer::JPEG : strtolower($format);
+        if ($format !== PdfRenderer::PNG && $format !== PdfRenderer::JPEG) {
+            throw new EpskitException('unknown image format: ' . $format);
+        }
+
+        return $format;
     }
 
     /** PDF files (and Illustrator 9+ files) start with "%PDF-" within their first kilobyte. */

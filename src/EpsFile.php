@@ -100,6 +100,12 @@ final class EpsFile
         return $this->dsc()->boundingBox();
     }
 
+    /** The ICC profile the file declares for its colors (%%BeginICCProfile, written by Photoshop), or null. */
+    public function iccProfile(): ?Pdf\IccProfile
+    {
+        return Pdf\IccProfile::fromPostScript($this->postScript());
+    }
+
     private function dosSection(int $offset, int $length): ?string
     {
         if ($this->dosHeader === null) {

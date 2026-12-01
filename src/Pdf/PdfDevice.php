@@ -69,14 +69,21 @@ final class PdfDevice implements Device
 
     /** Resource object of the grey Separation space used for grey shadings and JPEG images (gray display curve). */
     private ?string $grayCs = null;
+    /** The ICCBased color space of $profile, once written. */
+    private ?string $iccCs = null;
+    /** The grey display curve in use: none when the file's own profile describes its grey. */
+    private readonly ?float $gamma;
 
     /**
      * @param float|null $grayGamma when set, DeviceGray values g are written as sRGB(g^gamma): the display
      *        curve of Adobe applications and Ghostscript (gamma 1.8), for renderers that map grey linearly
      *        (PDFium). Thumbnailer uses 1.8; null keeps the values unchanged (a faithful PDF).
+     * @param IccProfile|null $profile the file's own color profile: its device family (CMYK, RGB or grey) is
+     *        written as an ICCBased space with it, so colors and images look as in the program that made them
      */
-    public function __construct(private readonly ?float $grayGamma = null)
+    public function __construct(private readonly ?float $grayGamma = null, private readonly ?IccProfile $profile = null)
     {
+        $this->gamma = $profile !== null && $profile->family === 'DeviceGray' ? null : $grayGamma;
         $this->w = new PdfWriter();
         $this->resourcesId = $this->w->reserve();
         $this->csArrayCache = new \WeakMap();
@@ -275,6 +282,10 @@ final class PdfDevice implements Device
         $components = $gs->family === 'DeviceGray' ? [$this->gray((float) ($gs->color[0] ?? 0))] : $gs->color;
         $values = implode(' ', array_map(static fn ($c) => PdfWriter::num((float) $c), $components));
         if ($simple !== null) {
+            if ($this->profile !== null && $gs->family === $this->profile->family) {
+                return $this->iccColor($values, $stroke);
+            }
+
             return $values . ' ' . $simple[$stroke ? 1 : 0] . "\n";
         }
         $cs = $this->colorSpace($gs->colorSpace);
@@ -285,6 +296,9 @@ final class PdfDevice implements Device
                 $v = [$this->gray((float) ($v[0] ?? 0))];
             }
             $v = array_map(static fn ($c) => PdfWriter::num(max(0.0, min(1.0, (float) $c))), $v);
+            if ($this->profile !== null && $this->profile->family === (['gray' => 'DeviceGray', 'rgb' => 'DeviceRGB'][$space] ?? 'DeviceCMYK')) {
+                return $this->iccColor(implode(' ', $v), $stroke);
+            }
 
             return implode(' ', $v) . ' ' . match ($space) {
                 'gray' => $stroke ? 'G' : 'g',
@@ -295,6 +309,28 @@ final class PdfDevice implements Device
         $name = $this->colorSpaceResource($cs);
 
         return "/$name " . ($stroke ? 'CS ' : 'cs ') . $values . ($stroke ? " SCN\n" : " scn\n");
+    }
+
+    /** Color operators for values in the file's own profile (an ICCBased space). */
+    private function iccColor(string $values, bool $stroke): string
+    {
+        return '/' . $this->colorSpaceResource($this->withProfile('/' . $this->profile?->family)) . ($stroke ? ' CS ' : ' cs ') . $values . ($stroke ? " SCN
+" : " scn
+");
+    }
+
+    /**
+     * The space to write for a device space: the ICCBased space of the file's profile when it describes
+     * that family, else the device space itself.
+     */
+    private function withProfile(string $csPdf): string
+    {
+        if ($this->profile === null || $csPdf !== '/' . $this->profile->family) {
+            return $csPdf;
+        }
+
+        return $this->iccCs ??= '[/ICCBased ' . $this->w->addStream($this->profile->data,
+            '/N ' . $this->profile->components . ' /Alternate /' . $this->profile->family) . ' 0 R]';
     }
 
     private function colorSpaceResource(string $object): string
@@ -377,7 +413,7 @@ final class PdfDevice implements Device
         $n = GraphicsOps::componentCount($base);
         if ($lookup instanceof PsString) {
             $table = str_pad(substr($lookup->value(), 0, ($hival + 1) * $n), ($hival + 1) * $n, "\0");
-            if ($basePdf === '/DeviceGray' && $this->grayGamma !== null) {
+            if ($basePdf === '/DeviceGray' && $this->gamma !== null) {
                 $table = implode('', array_map(fn (string $b): string => chr((int) round($this->gray(ord($b) / 255) * 255)), str_split($table)));
             }
         } else {
@@ -394,7 +430,7 @@ final class PdfDevice implements Device
             }
         }
 
-        return "[/Indexed $basePdf $hival <" . bin2hex($table) . '>]';
+        return '[/Indexed ' . $this->withProfile($basePdf) . " $hival <" . bin2hex($table) . '>]';
     }
 
     private function separation(PsArray $cs, int $depth): string
@@ -403,7 +439,7 @@ final class PdfDevice implements Device
         $n = $name instanceof PsName ? $name->name : ($name instanceof PsString ? $name->value() : 'Unnamed');
         [$altPdf, $fn] = $this->tintFunction($cs->get(3), [$n], $cs->get(2), $depth);
 
-        return '[/Separation ' . PdfWriter::name($n) . " $altPdf $fn 0 R]";
+        return '[/Separation ' . PdfWriter::name($n) . ' ' . $this->withProfile($altPdf) . " $fn 0 R]";
     }
 
     private function deviceN(PsArray $cs, int $depth): string
@@ -415,7 +451,7 @@ final class PdfDevice implements Device
         $list = array_map(static fn ($v) => $v instanceof PsName ? $v->name : ($v instanceof PsString ? $v->value() : 'Unnamed'), $names->items());
         [$altPdf, $fn] = $this->tintFunction($cs->get(3), $list, $cs->get(2), $depth);
 
-        return '[/DeviceN [' . implode(' ', array_map([PdfWriter::class, 'name'], $list)) . "] $altPdf $fn 0 R]";
+        return '[/DeviceN [' . implode(' ', array_map([PdfWriter::class, 'name'], $list)) . '] ' . $this->withProfile($altPdf) . " $fn 0 R]";
     }
 
     /**
@@ -580,7 +616,7 @@ final class PdfDevice implements Device
             $dict .= ' /ImageMask true /BitsPerComponent 1';
         } else {
             $csPdf = $this->colorSpace($img['colorSpace']);
-            $grayCurve = $csPdf === '/DeviceGray' && $this->grayGamma !== null;
+            $grayCurve = $csPdf === '/DeviceGray' && $this->gamma !== null;
             if ($grayCurve && $img['jpeg'] !== null) {
                 $csPdf = $this->grayColorSpace();
             } elseif ($grayCurve) {
@@ -598,7 +634,7 @@ final class PdfDevice implements Device
                 $csPdf = '[/Indexed /DeviceGray ' . ($n - 1) . ' <' . bin2hex($table) . '>]';
                 $decode = null;
             }
-            $dict .= ' /ColorSpace ' . $csPdf;
+            $dict .= ' /ColorSpace ' . $this->withProfile($csPdf);
         }
         if ($img['jpeg'] !== null) {
             $jpeg = JpegInfo::withoutAdobeInversion($img['jpeg']);
@@ -765,7 +801,7 @@ final class PdfDevice implements Device
             }
             $csObj = $sh->vals['ColorSpace'] ?? throw new PsError('undefined', 'ColorSpace');
             $csPdf = $this->colorSpace($csObj);
-            $dict = "/ShadingType $type /ColorSpace " . ($csPdf === '/DeviceGray' ? $this->grayColorSpace() : $csPdf);
+            $dict = "/ShadingType $type /ColorSpace " . $this->withProfile($csPdf === '/DeviceGray' ? $this->grayColorSpace() : $csPdf);
             foreach (['Background', 'BBox', 'AntiAlias', 'Domain', 'Matrix', 'Coords', 'Extend', 'Decode', 'BitsPerCoordinate', 'BitsPerComponent', 'BitsPerFlag', 'VerticesPerRow'] as $k) {
                 if (isset($sh->vals[$k]) && ($k !== 'Matrix' || $type === 1)) {
                     $dict .= ' /' . $k . ' ' . self::value($sh->vals[$k]);
@@ -792,10 +828,10 @@ final class PdfDevice implements Device
     /** A grey value as written: unchanged, or through the display curve sRGB(g^gamma). */
     private function gray(float $g): float
     {
-        if ($this->grayGamma === null) {
+        if ($this->gamma === null) {
             return $g;
         }
-        $y = max(0.0, min(1.0, $g)) ** $this->grayGamma;
+        $y = max(0.0, min(1.0, $g)) ** $this->gamma;
 
         return $y <= 0.0031308 ? 12.92 * $y : 1.055 * ($y ** (1 / 2.4)) - 0.055;
     }
@@ -806,7 +842,7 @@ final class PdfDevice implements Device
      */
     private function grayColorSpace(): string
     {
-        if ($this->grayGamma === null) {
+        if ($this->gamma === null) {
             return '/DeviceGray';
         }
 
@@ -815,10 +851,13 @@ final class PdfDevice implements Device
     }
 
     /** A PDF function (object reference) or array of functions from PostScript function dictionaries. */
-    private function functionObject(mixed $f): string
+    private function functionObject(mixed $f, int $depth = 0): string
     {
+        if ($depth > 16) {
+            throw new PsError('limitcheck', 'functions nested too deeply');
+        }
         if ($f instanceof PsArray) {
-            return '[' . implode(' ', array_map(fn ($x) => $this->functionObject($x), $f->items())) . ']';
+            return '[' . implode(' ', array_map(fn ($x) => $this->functionObject($x, $depth + 1), $f->items())) . ']';
         }
         if (!$f instanceof PsDict) {
             throw new PsError('typecheck', 'Function');
@@ -837,7 +876,7 @@ final class PdfDevice implements Device
             }
         }
         if ($type === 3) {
-            $dict .= ' /Functions ' . $this->functionObject($f->vals['Functions'] ?? throw new PsError('undefined', 'Functions'));
+            $dict .= ' /Functions ' . $this->functionObject($f->vals['Functions'] ?? throw new PsError('undefined', 'Functions'), $depth + 1);
         }
         if ($type !== 0) {
             return $this->w->add('<< ' . $dict . ' >>') . ' 0 R';
@@ -951,14 +990,18 @@ final class PdfDevice implements Device
     }
 
     /** PDF text of a simple PostScript value (number, boolean, name, string, array). */
-    private static function value(mixed $v): string
+    private static function value(mixed $v, int $depth = 0): string
     {
+        if ($depth > 16) {
+            return 'null'; // arrays nested this deep are not meaningful PDF values
+        }
+
         return match (true) {
             is_int($v), is_float($v) => PdfWriter::num($v, 6),
             is_bool($v) => $v ? 'true' : 'false',
             $v instanceof PsName => PdfWriter::name($v->name),
             $v instanceof PsString => '<' . bin2hex($v->value()) . '>',
-            $v instanceof PsArray => '[' . implode(' ', array_map([self::class, 'value'], $v->items())) . ']',
+            $v instanceof PsArray => '[' . implode(' ', array_map(static fn ($x) => self::value($x, $depth + 1), $v->items())) . ']',
             default => 'null',
         };
     }

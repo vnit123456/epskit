@@ -74,6 +74,9 @@ final class ResourceOps
             $category = $vm->popNameText();
             $instance = $vm->pop();
             $key = $vm->pop();
+            if ($category === 'Font' || $category === 'CIDFont') {
+                FontOps::definedByProgram($vm, $key);
+            }
             $vm->push(self::define($vm, $key, $instance, $category));
         });
         $vm->op('undefineresource', static function () use ($vm): void {
@@ -345,6 +348,7 @@ final class ResourceOps
                 throw new PsError('ioerror', 'CIDFont data ends early');
             }
             $vm->dictPut($font, PsName::lit('GlyphData'), $vm->newString($data));
+            FontOps::definedByProgram($vm, $name);
             self::define($vm, $name, $font, 'CIDFont');
             array_pop($vm->d);
             array_pop($vm->d);

@@ -24,14 +24,15 @@ final class Pdfium
      * Renderer for this computer; throws when no PDFium is found.
      *
      * @param string|null $path a PDFium folder, library or program; null: EPSKIT_PDFIUM, then the bundled builds
+     * @param bool $program use the program even when FFI is enabled (a separate process: slower, but isolated)
      */
-    public static function renderer(?string $path = null): PdfRenderer
+    public static function renderer(?string $path = null, bool $program = false): PdfRenderer
     {
         $candidates = $path !== null ? [$path] : array_values(array_filter([getenv('EPSKIT_PDFIUM') ?: null, self::BUNDLED]));
         $errors = [];
         foreach ($candidates as $dir) {
             [$lib, $cli] = self::files($dir);
-            if ($lib !== null && PdfiumFfi::ffiEnabled() && extension_loaded('gd')) {
+            if ($lib !== null && !$program && PdfiumFfi::ffiEnabled() && extension_loaded('gd')) {
                 try {
                     return new PdfiumFfi($lib);
                 } catch (EpskitException $e) {

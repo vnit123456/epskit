@@ -670,6 +670,33 @@ final class Fixtures
         return $out;
     }
 
+    /**
+     * A minimal ICC v2 profile (ICC.1:2001-04): grey ('GRAY') with a gamma curve (kTRC) and a D50 white point,
+     * or with $space 'CMYK' / 'RGB ' only a header and white point (enough for the header checks, not for
+     * rendering).
+     */
+    public static function iccProfile(float $gamma = 1.0, string $space = 'GRAY'): string
+    {
+        $s15 = static fn (float $v): string => pack('N', (int) round($v * 65536) & 0xFFFFFFFF);
+        $xyz = 'XYZ ' . "\0\0\0\0" . $s15(0.9642) . $s15(1.0) . $s15(0.8249);
+        $tags = ['wtpt' => $xyz];
+        if ($space === 'GRAY') {
+            $tags['kTRC'] = 'curv' . "\0\0\0\0" . pack('N', 1) . pack('n', (int) round($gamma * 256)) . "\0\0";
+        }
+        $table = pack('N', count($tags));
+        $offset = 128 + 4 + 12 * count($tags);
+        $data = '';
+        foreach ($tags as $sig => $body) {
+            $table .= $sig . pack('NN', $offset + strlen($data), strlen($body));
+            $data .= str_pad($body, (int) ceil(strlen($body) / 4) * 4, "\0");
+        }
+        $size = 128 + strlen($table) + strlen($data);
+        $header = pack('N', $size) . "\0\0\0\0" . pack('N', 0x02100000) . 'mntr' . $space . 'XYZ ' . str_repeat("\0", 12) . 'acsp'
+            . str_repeat("\0", 24) . pack('N', 0) . $s15(0.9642) . $s15(1.0) . $s15(0.8249) . str_repeat("\0", 48);
+
+        return $header . $table . $data;
+    }
+
     /** The decompressed stream of PDF object $id (or of the page's /Contents when $id is null). */
     public static function pdfStream(string $pdf, ?int $id = null): string
     {

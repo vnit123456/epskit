@@ -160,10 +160,10 @@ final class MiscOps
      *
      * @param array<int, true> $seen
      */
-    public static function bind(Interpreter $vm, PsArray $a, array &$seen): void
+    public static function bind(Interpreter $vm, PsArray $a, array &$seen, int $depth = 0): void
     {
         $id = spl_object_id($a->buf);
-        if (isset($seen[$id])) {
+        if (isset($seen[$id]) || $depth > 200) { // deeper nesting is left unbound (no unbounded PHP recursion)
             return;
         }
         $seen[$id] = true;
@@ -176,7 +176,7 @@ final class MiscOps
                     $vm->arrayPut($a, $i, $val);
                 }
             } elseif ($v instanceof PsArray && $v->exec) {
-                self::bind($vm, $v, $seen);
+                self::bind($vm, $v, $seen, $depth + 1);
             }
         }
     }

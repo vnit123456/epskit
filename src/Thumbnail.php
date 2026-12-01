@@ -26,10 +26,22 @@ final class Thumbnail
     ) {
     }
 
-    /** Warnings of the conversion (fonts substituted, features not converted…). @return list<string> */
+    /**
+     * Warnings of the conversion (fonts substituted, features not converted…), first the error that stopped
+     * the PostScript program when it did not finish (the image then shows what was drawn before).
+     *
+     * @return list<string>
+     */
     public function warnings(): array
     {
-        return $this->conversion?->warnings ?? [];
+        $c = $this->conversion;
+        if ($c === null) {
+            return [];
+        }
+        $stop = !$c->complete && $c->failure !== null
+            ? ['not complete: PostScript error ' . ($c->failure['error'] ?? '?') . ' in ' . ($c->failure['command'] ?? '?')] : [];
+
+        return array_merge($stop, $c->warnings);
     }
 
     public function save(string $path): void
