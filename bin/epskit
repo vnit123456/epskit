@@ -33,7 +33,7 @@ const USAGE = <<<TXT
       epskit preview <file.eps> <out.png> [--min=N]
                                                Write the best preview as PNG (long side >= N px); exit 2 if none
       epskit extract <file.eps> <dir>          Write every preview (native format and PNG) into <dir>
-      epskit thumbnail <file> <out.png|out.jpg> [--dpi=160] [--max-width=N] [--max-height=N] [--quality=90] [--page=1] [--resolution-tag=N] [--sharpen=0.2] [--pdfium=path]
+      epskit thumbnail <file> <out.png|out.jpg> [--dpi=160] [--max-width=N] [--max-height=N] [--quality=90] [--page=1] [--resolution-tag=N] [--sharpen=0.2] [--meta=name=value]... [--copy-metadata] [--pdfium=path]
                                                Render an .eps, .ai or .pdf file as an image (PDFium)
 
     TXT;
@@ -57,15 +57,22 @@ try {
             exit(1);
         }
         $opt = ['dpi' => '160', 'quality' => '90', 'page' => '1', 'pdfium' => null, 'max-width' => null, 'max-height' => null, 'resolution-tag' => null, 'sharpen' => '0.2'];
+        $meta = [];
+        $copy = false;
         foreach (array_slice($argv, 4) as $a) {
             if (preg_match('/^--(dpi|quality|page|pdfium|max-width|max-height|resolution-tag|sharpen)=(.+)$/', $a, $m) === 1) {
                 $opt[$m[1]] = $m[2];
+            } elseif (preg_match('/^--meta=([^=]+)=(.*)$/s', $a, $m) === 1) {
+                // keywords and creator take several values separated by commas
+                $meta[$m[1]] = in_array($m[1], ['keywords', 'creator'], true) ? array_map('trim', explode(',', $m[2])) : $m[2];
+            } elseif ($a === '--copy-metadata') {
+                $copy = true;
             }
         }
         $thumb = (new Epskit(Pdfium::renderer($opt['pdfium'])))->convertThumbnail($file, $out, (float) $opt['dpi'],
             $opt['max-width'] === null ? null : (int) $opt['max-width'], $opt['max-height'] === null ? null : (int) $opt['max-height'],
             null, (int) $opt['quality'], (int) $opt['page'], $opt['resolution-tag'] === null ? null : (int) $opt['resolution-tag'],
-            (float) $opt['sharpen']);
+            (float) $opt['sharpen'], $meta, $copy);
         echo json_encode(['source' => $thumb->source, 'width' => $thumb->width, 'height' => $thumb->height,
             'ms' => $thumb->milliseconds, 'warnings' => $thumb->warnings()], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), PHP_EOL;
         exit(0);

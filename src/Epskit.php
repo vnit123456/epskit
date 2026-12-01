@@ -56,18 +56,21 @@ final class Epskit
      * @param string|null $format "png" or "jpeg" (default: from $output, else PNG)
      * @param int|null $resolutionTag resolution written into the file, only metadata (default: $dpi; the CMS used 72)
      * @param float $sharpen light sharpening after rendering (thin lines stay clear in small images); 0: off
+     * @param array<string, string|int|float|list<string>> $metadata XMP fields written into the image: title,
+     *        description, creator, copyright, keywords, source, created, rating, credit, copyrightUrl, or own names
+     * @param bool $copyMetadata copy the source file's own XMP into the image ($metadata is applied over it)
      */
     public function convertThumbnail(string $input, ?string $output = null, float $dpi = 160.0, ?int $maxWidth = null,
         ?int $maxHeight = null, ?string $format = null, int $quality = 90, int $page = 1, ?int $resolutionTag = null,
-        float $sharpen = 0.2): Thumbnail
+        float $sharpen = 0.2, array $metadata = [], bool $copyMetadata = false): Thumbnail
     {
-        return Guard::run(function () use ($input, $output, $dpi, $maxWidth, $maxHeight, $format, $quality, $page, $resolutionTag, $sharpen): Thumbnail {
+        return Guard::run(function () use ($input, $output, $dpi, $maxWidth, $maxHeight, $format, $quality, $page, $resolutionTag, $sharpen, $metadata, $copyMetadata): Thumbnail {
             $format ??= $output !== null && preg_match('/\.jpe?g$/i', $output) === 1 ? PdfRenderer::JPEG : PdfRenderer::PNG;
             $this->thumbnailer ??= new Thumbnailer($this->renderer ?? Pdfium::renderer(program: $this->isolate),
                 new EpsToPdf($this->limits, $this->fonts, 1.8));
             $thumb = self::isContents($input)
-                ? $this->thumbnailer->fromString($input, $dpi, $format, $quality, $page, $maxWidth, $maxHeight, $resolutionTag, $sharpen)
-                : $this->thumbnailer->fromFile(self::checkFile($input), $dpi, $format, $quality, $page, $maxWidth, $maxHeight, $resolutionTag, $sharpen);
+                ? $this->thumbnailer->fromString($input, $dpi, $format, $quality, $page, $maxWidth, $maxHeight, $resolutionTag, $sharpen, $metadata, $copyMetadata)
+                : $this->thumbnailer->fromFile(self::checkFile($input), $dpi, $format, $quality, $page, $maxWidth, $maxHeight, $resolutionTag, $sharpen, $metadata, $copyMetadata);
             if ($output !== null) {
                 $thumb->save($output);
             }

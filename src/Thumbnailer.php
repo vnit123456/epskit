@@ -40,11 +40,16 @@ final class Thumbnailer
      *        programs use for the printed size; the pixels do not change. Default: $dpi
      * @param float $sharpen light sharpening after rendering, so thin lines stay clear in small images
      *        (see ImageSize::sharpen()); 0 turns it off
+     * @param array<string, string|int|float|list<string>> $metadata XMP fields written into the image (see
+     *        XmpMetadata::packet()), e.g. ['title' => …, 'copyright' => …]
+     * @param bool $copyMetadata copy the source file's own XMP (title, author, dates, IDs…; without its
+     *        thumbnails and history) into the image; $metadata is applied over it
      */
     public function fromFile(string $path, float $dpi = 160.0, string $format = PdfRenderer::PNG, int $quality = 90, int $page = 1,
-        ?int $maxWidth = null, ?int $maxHeight = null, ?int $resolutionTag = null, float $sharpen = 0.2): Thumbnail
+        ?int $maxWidth = null, ?int $maxHeight = null, ?int $resolutionTag = null, float $sharpen = 0.2,
+        array $metadata = [], bool $copyMetadata = false): Thumbnail
     {
-        return Guard::run(function () use ($path, $dpi, $format, $quality, $page, $maxWidth, $maxHeight, $resolutionTag, $sharpen): Thumbnail {
+        return Guard::run(function () use ($path, $dpi, $format, $quality, $page, $maxWidth, $maxHeight, $resolutionTag, $sharpen, $metadata, $copyMetadata): Thumbnail {
             $head = @file_get_contents($path, false, null, 0, 1024);
             if ($head === false) {
                 throw new EpskitException('cannot read ' . $path);
@@ -55,6 +60,7 @@ final class Thumbnailer
                 $format = self::format($format);
                 $image = ($this->renderer ??= Pdfium::renderer())->renderFile($path, $dpi, $format, $page, $quality, $maxWidth, $maxHeight, $sharpen);
                 $image = ImageSize::tagResolution($image, $resolutionTag ?? (int) round($dpi));
+                $image = self::withMetadata($image, $metadata, $copyMetadata ? static fn (): ?string => XmpMetadata::findInFile($path) : null);
                 $size = @getimagesizefromstring($image);
 
                 return new Thumbnail($image, $format, (int) ($size[0] ?? 0), (int) ($size[1] ?? 0), Thumbnail::SOURCE_PDF, null,
@@ -66,19 +72,22 @@ final class Thumbnailer
                 throw new EpskitException('cannot read ' . $path);
             }
 
-            return $this->make($data, $dpi, $format, $quality, $page, $maxWidth, $maxHeight, $resolutionTag, $sharpen);
+            return $this->make($data, $dpi, $format, $quality, $page, $maxWidth, $maxHeight, $resolutionTag, $sharpen, $metadata, $copyMetadata);
         });
     }
 
     /** @param string $format PdfRenderer::PNG or PdfRenderer::JPEG; see fromFile() */
     public function fromString(string $data, float $dpi = 160.0, string $format = PdfRenderer::PNG, int $quality = 90, int $page = 1,
-        ?int $maxWidth = null, ?int $maxHeight = null, ?int $resolutionTag = null, float $sharpen = 0.2): Thumbnail
+        ?int $maxWidth = null, ?int $maxHeight = null, ?int $resolutionTag = null, float $sharpen = 0.2,
+        array $metadata = [], bool $copyMetadata = false): Thumbnail
     {
-        return Guard::run(fn (): Thumbnail => $this->make($data, $dpi, $format, $quality, $page, $maxWidth, $maxHeight, $resolutionTag, $sharpen));
+        return Guard::run(function () use ($data, $dpi, $format, $quality, $page, $maxWidth, $maxHeight, $resolutionTag, $sharpen, $metadata, $copyMetadata): Thumbnail {
+            return $this->make($data, $dpi, $format, $quality, $page, $maxWidth, $maxHeight, $resolutionTag, $sharpen, $metadata, $copyMetadata);
+        });
     }
 
     private function make(string $data, float $dpi, string $format, int $quality, int $page, ?int $maxWidth, ?int $maxHeight, ?int $resolutionTag,
-        float $sharpen): Thumbnail
+        float $sharpen, array $metadata = [], bool $copyMetadata = false): Thumbnail
     {
         $t0 = microtime(true);
         $format = self::format($format);
@@ -102,10 +111,26 @@ final class Thumbnailer
         }
         $image = ($this->renderer ??= Pdfium::renderer())->render($pdf, $dpi, $format, $page, $quality, $maxWidth, $maxHeight, $sharpen);
         $image = ImageSize::tagResolution($image, $resolutionTag ?? (int) round($dpi));
+        $image = self::withMetadata($image, $metadata, $copyMetadata
+            ? static fn (): ?string => XmpMetadata::find($source === Thumbnail::SOURCE_PDF ? $data : EpsFile::fromString($data)->postScript()) : null);
         $size = @getimagesizefromstring($image);
 
         return new Thumbnail($image, $format, (int) ($size[0] ?? 0), (int) ($size[1] ?? 0), $source, $conversion,
             (int) round((microtime(true) - $t0) * 1000));
+    }
+
+    /**
+     * @param array<string, mixed> $fields
+     * @param \Closure(): ?string|null $source finds the source's own XMP packet, when it is to be copied
+     */
+    private static function withMetadata(string $image, array $fields, ?\Closure $source): string
+    {
+        if ($fields === [] && $source === null) {
+            return $image;
+        }
+        $packet = XmpMetadata::packet($fields, $source !== null ? $source() : null);
+
+        return $packet === null ? $image : ImageSize::embedXmp($image, $packet);
     }
 
     private static function format(string $format): string

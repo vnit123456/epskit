@@ -83,6 +83,61 @@ final class ImageSize
         return $image;
     }
 
+    /**
+     * Writes an XMP packet into a JPEG (an APP1 segment after JFIF, as Adobe applications do) or a PNG (an
+     * iTXt chunk "XML:com.adobe.xmp" before the image data), replacing one that is already there.
+     */
+    public static function embedXmp(string $image, string $packet): string
+    {
+        if (str_starts_with($image, "\xFF\xD8")) {
+            $name = "http://ns.adobe.com/xap/1.0/\0";
+            if (strlen($name) + strlen($packet) + 2 > 0xFFFF) {
+                throw new EpskitException('metadata too large for a JPEG segment');
+            }
+            $segment = "\xFF\xE1" . pack('n', strlen($name) + strlen($packet) + 2) . $name . $packet;
+            // walk the markers before the image data: keep APP0 first, drop an older XMP segment
+            $pos = 2;
+            $insert = 2;
+            while ($pos + 4 <= strlen($image) && $image[$pos] === "\xFF") {
+                $marker = ord($image[$pos + 1]);
+                if ($marker === 0xDA || $marker < 0xC0) {
+                    break;
+                }
+                $len = unpack('n', $image, $pos + 2)[1];
+                $isXmp = $marker === 0xE1 && substr($image, $pos + 4, strlen($name)) === $name;
+                if ($marker === 0xE0) {
+                    $insert = $pos + 2 + $len;
+                }
+                if ($isXmp) {
+                    $image = substr($image, 0, $pos) . substr($image, $pos + 2 + $len);
+                    continue;
+                }
+                $pos += 2 + $len;
+            }
+
+            return substr($image, 0, $insert) . $segment . substr($image, $insert);
+        }
+        if (str_starts_with($image, "\x89PNG\r\n\x1a\n")) {
+            $data = "XML:com.adobe.xmp\0\0\0\0\0" . $packet;
+            $chunk = pack('N', strlen($data)) . 'iTXt' . $data . pack('N', crc32('iTXt' . $data));
+            $pos = 8;
+            while ($pos + 8 <= strlen($image)) {
+                $len = unpack('N', $image, $pos)[1];
+                $type = substr($image, $pos + 4, 4);
+                if ($type === 'iTXt' && str_starts_with(substr($image, $pos + 8, 18), "XML:com.adobe.xmp\0")) {
+                    $image = substr($image, 0, $pos) . substr($image, $pos + 12 + $len);
+                    continue;
+                }
+                if ($type === 'IDAT' || $type === 'IEND') {
+                    return substr($image, 0, $pos) . $chunk . substr($image, $pos);
+                }
+                $pos += 12 + $len;
+            }
+        }
+
+        return $image;
+    }
+
     /** Images larger than this (width × height) are not sharpened: their lines are several pixels wide anyway. */
     public const SHARPEN_MAX_PIXELS = 16_000_000;
 

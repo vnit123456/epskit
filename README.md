@@ -61,6 +61,29 @@ starts to show halos). Images over 16 million pixels are not sharpened.
 $epskit->convertThumbnail('artwork.eps', 'artwork.png', sharpen: 0);
 ```
 
+### Metadata
+
+Thumbnails carry no metadata unless asked (only their resolution). XMP metadata, which Photoshop, Bridge,
+Lightroom and Windows read, can be written into the JPEG or PNG:
+
+```php
+$epskit->convertThumbnail('artwork.eps', 'artwork.jpg', metadata: [
+    'title' => 'Turning tool holder',
+    'creator' => ['Design team'],
+    'copyright' => '© Example Co.',
+    'keywords' => ['turning', 'holder'],
+    'assetId' => 'A-001',              // names of your own are stored as epskit:assetId
+]);
+
+// the source file's own XMP (title, author, dates, document IDs…), with your fields over it
+$epskit->convertThumbnail('artwork.ai', 'artwork.jpg', copyMetadata: true, metadata: ['assetId' => 'A-001']);
+```
+
+Fields with a short name: `title`, `description`, `creator` (list), `copyright`, `keywords` (list),
+`source`, `created`, `rating`, `credit`, `copyrightUrl`. Copied packets leave out the source's embedded
+thumbnails and edit history, and are trimmed to their essential parts when still over 65 000 bytes (the
+size of one JPEG metadata segment). Needs `ext-dom` (part of the usual PHP builds).
+
 ### Multi-page PDF files
 
 The first page is rendered; another one is chosen with `page`. PDF files (and Illustrator 9+ files) are
@@ -122,12 +145,15 @@ then false and `$thumb->conversion->failure` says why.
 | `page` | 1 | Page of a PDF |
 | `resolutionTag` | `dpi` | Resolution written into the file (JPEG JFIF / PNG pHYs), only metadata that layout programs use for the printed size; the pixels do not change. The CMS wrote 72 into its small thumbnails |
 | `sharpen` | 0.2 | Light sharpening after rendering, so thin lines stay clear in small images; 0: off |
+| `metadata` | none | XMP fields written into the image (see *Metadata*) |
+| `copyMetadata` | false | Copy the source file's own XMP into the image |
 
 ### Command line
 
 ```
 vendor/bin/epskit thumbnail artwork.ai artwork.png --dpi=160 --max-width=400 --max-height=400
 vendor/bin/epskit thumbnail artwork.eps artwork_s.jpg --dpi=160 --resolution-tag=72
+vendor/bin/epskit thumbnail artwork.ai artwork.jpg --copy-metadata --meta=assetId=A-001 --meta=keywords=turning,holder
 ```
 
 ## Status

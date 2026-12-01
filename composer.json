@@ -24,6 +24,7 @@
     },
     "suggest": {
         "ext-gd": "Needed to convert JPEG previews to PNG and to write images rendered through FFI",
+        "ext-dom": "Needed to write XMP metadata into thumbnails (metadata / copyMetadata options)",
         "ext-ffi": "Fast in-process PDF rendering with the bundled PDFium library (otherwise the bundled pdfium-cli program is used)"
     },
     "autoload": {
