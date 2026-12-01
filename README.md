@@ -6,24 +6,51 @@ with [PDFium](https://pdfium.googlesource.com/pdfium/).
 
 ## Usage
 
+### Create the converter
+
 ```php
 $epskit = new Epskit\Epskit();
+```
 
-// Thumbnail of an .eps, .ai or .pdf file
-$epskit->convertThumbnail('artwork.eps', 'artwork.png');      // 160 dpi: the artwork's own size
+### Thumbnail of an .eps, .ai or .pdf file
+
+The image is written to the output file; its extension (`.png`, `.jpg`) chooses the format. By default
+the resolution is 160 dpi, so the image has the artwork's own size.
+
+```php
+$epskit->convertThumbnail('artwork.eps', 'artwork.png');
+```
+
+### Thumbnail that fits in a box
+
+The image is made smaller to fit in 200 × 200 px (aspect ratio kept, never enlarged).
+
+```php
 $epskit->convertThumbnail('artwork.ai', 'artwork_s.jpg', maxWidth: 200, maxHeight: 200);
+```
 
-// In memory
+### Thumbnail in memory
+
+Without an output file, the image stays in memory.
+
+```php
 $thumb = $epskit->convertThumbnail('artwork.pdf');
-echo $thumb->width . ' x ' . $thumb->height;
-$png = $thumb->image;                                          // PNG bytes
 
-// EPS → PDF
+echo $thumb->width . ' x ' . $thumb->height;
+$png = $thumb->image; // PNG bytes
+```
+
+### EPS → PDF
+
+```php
 $result = $epskit->convertPdf('artwork.eps', 'artwork.pdf');
+
 foreach ($result->warnings as $warning) {
-    echo $warning, "\n";                                       // e.g. a font that was substituted
+    echo $warning, "\n"; // e.g. a font that was substituted
 }
 ```
+
+### Errors
 
 Only `.eps`, `.ai` and `.pdf` files are accepted; any other file, or a file whose contents do not match
 its extension, raises an `Epskit\EpskitException`:
@@ -36,7 +63,7 @@ try {
 }
 ```
 
-Options of `convertThumbnail()`:
+### Options of `convertThumbnail()`
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -46,7 +73,11 @@ Options of `convertThumbnail()`:
 | `quality` | 90 | JPEG quality |
 | `page` | 1 | Page of a PDF |
 
-Command line: `vendor/bin/epskit thumbnail artwork.ai artwork.png --dpi=160 --max-width=400 --max-height=400`.
+### Command line
+
+```
+vendor/bin/epskit thumbnail artwork.ai artwork.png --dpi=160 --max-width=400 --max-height=400
+```
 
 ## Status
 
