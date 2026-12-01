@@ -89,7 +89,7 @@ substitute fonts found on the computer (see *Fonts that are not embedded*).
 ## Requirements
 
 - PHP 8.1 or later with `ext-zlib` and `ext-gd`.
-- `ext-ffi` (optional) for fast thumbnails: see *How thumbnails are made*.
+- `ext-ffi` enabled (`ffi.enable=true`) for fast thumbnails — recommended, see *Enable FFI on the server*.
 
 ## Installation
 
@@ -98,6 +98,30 @@ composer require epskit/epskit
 ```
 
 (The package is not published yet; use a path repository in the meantime.)
+
+### Enable FFI on the server (recommended)
+
+Thumbnails work without any configuration, but then each one takes about 2–3 s (the bundled `pdfium-cli`
+program is started every time). With PHP's FFI extension enabled, PDFium runs inside PHP: about
+20–700 ms per thumbnail. Composer cannot change php.ini, so do this once on each server:
+
+```ini
+; php.ini used by the web server (Apache, PHP-FPM) and by the command line
+extension=ffi
+ffi.enable=true
+```
+
+- **Windows**: `php_ffi.dll` ships with PHP in the `ext` folder; remove the `;` in front of
+  `extension=ffi`, and change `ffi.enable` from its default `preload` (which only works on the command
+  line) to `true`.
+- **Linux**: FFI is part of the usual PHP packages (e.g. Ubuntu `php8.x-cli` / `php8.x-fpm`); set
+  `ffi.enable=true` in the php.ini of the web server (e.g. `/etc/php/8.x/apache2/php.ini` or
+  `/etc/php/8.x/fpm/php.ini`).
+- Restart the web server, then check: `php -r "var_dump(extension_loaded('ffi'), ini_get('ffi.enable'));"`
+  on the command line, and the *FFI* section of `phpinfo()` for the web server.
+
+`ffi.enable=true` lets PHP code on that server load native libraries; keep it to servers whose PHP code
+you control.
 
 ## How thumbnails are made
 
