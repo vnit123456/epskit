@@ -80,7 +80,7 @@ final class ThumbnailerTest extends TestCase
     public function testNothingDrawnIsAnError(): void
     {
         $t = new Thumbnailer(self::stub());
-        // an Illustrator 3–8 native file: its procedures are not in the file, so nothing can be drawn
+        // an Illustrator 3–6 native file: its procedures are not in the file, so nothing can be drawn
         $ai = "%!PS-Adobe-3.0\n%%BoundingBox: 0 0 10 10\n%%EndComments\nAdobe_packedarray /initialize get exec\n0 0 10 10 rectfill\n%%EOF\n";
         try {
             $t->fromString($ai);

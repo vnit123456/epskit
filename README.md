@@ -174,7 +174,8 @@ substitute fonts found on the computer (see *Fonts that are not embedded*).
 composer require epskit/epskit
 ```
 
-(The package is not published yet; use a path repository in the meantime.)
+The package is on [Packagist](https://packagist.org/packages/epskit/epskit); the PDFium library and program
+for Windows x64 and Linux x64 come with it.
 
 ### Enable FFI on the server (recommended)
 
@@ -206,6 +207,11 @@ PDF files and Illustrator 9+ files (which are PDF files) are rendered by
 [PDFium](https://pdfium.googlesource.com/pdfium/); EPS files and Illustrator 3–8 files (PostScript) are
 first converted to PDF by `Epskit\EpsToPdf`, then rendered. The image covers the page (PDF) or the
 bounding box (EPS), on white.
+
+Files saved in the native format of Illustrator 3–6 cannot be drawn: they do not contain the PostScript
+procedures their drawing commands need (only Illustrator itself understands them; Ghostscript cannot draw
+them either). `convertThumbnail()` then throws an `EpskitException` saying so. Illustrator 7 and 8 files
+include the procedures and are drawn.
 
 PDFium is bundled for Windows x64 and Linux x64 in `resources/pdfium/` (nothing else to install): the
 PDFium library and the `pdfium-cli` program ([klippa-app/pdfium-cli](https://github.com/klippa-app/pdfium-cli),

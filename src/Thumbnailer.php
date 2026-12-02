@@ -103,7 +103,7 @@ final class Thumbnailer
                 $f = $conversion->failure;
                 throw new EpskitException(sprintf('nothing could be drawn: PostScript error %s in %s%s', $f['error'] ?? '?', $f['command'] ?? '?',
                     str_starts_with((string) ($f['command'] ?? ''), 'Adobe_')
-                        ? ' (an Illustrator file without its PostScript procedures, e.g. the native format of Illustrator 3–8: save it as EPS)' : ''));
+                        ? ' (an Illustrator file without its PostScript procedures, e.g. the native format of Illustrator 3–6: save it as EPS or in a newer format)' : ''));
             }
             $pdf = $conversion->pdf;
             $source = Thumbnail::SOURCE_POSTSCRIPT;
